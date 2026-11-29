@@ -106,6 +106,120 @@ function normalizeTolerateList(value) {
 
 const collapseFailureName = (name) => String(name).replace(/\s+/g, ' ').trim();
 
+const CUSTOM_MAX_SCAN_CHARS = 8 * 1024 * 1024;
+const CUSTOM_MAX_LINE_CHARS = 4096;
+const CUSTOM_PLACEHOLDERS = ['{name}', '{file}', '{passed}', '{failed}'];
+
+/**
+ * Split a template into alternating literal/placeholder tokens without a
+ * regular expression. Returns null for a template that is not matchable (empty,
+ * leading placeholder, adjacent placeholders, unknown or non-string).
+ */
+function parseTemplate(template) {
+  if (typeof template !== 'string' || !template) return null;
+  const tokens = [];
+  let literal = '';
+  for (let i = 0; i < template.length;) {
+    if (template[i] === '{') {
+      const known = CUSTOM_PLACEHOLDERS.find((placeholder) => template.startsWith(placeholder, i));
+      if (!known) return null;
+      if (!literal) return null; // leading or adjacent placeholders are ambiguous
+      tokens.push({ literal });
+      tokens.push({ placeholder: known.slice(1, -1) });
+      literal = '';
+      i += known.length;
+    } else {
+      literal += template[i];
+      i += 1;
+    }
+  }
+  if (literal) tokens.push({ literal });
+  return tokens.length && tokens[0].literal ? tokens : null;
+}
+
+/** Match one line against parsed tokens; shortest capture, linear in the line. */
+function matchTemplateLine(line, tokens) {
+  if (!line.startsWith(tokens[0].literal)) return null;
+  const captures = {};
+  let pos = tokens[0].literal.length;
+  for (let i = 1; i < tokens.length; i += 2) {
+    const key = tokens[i].placeholder;
+    const next = tokens[i + 1];
+    let value;
+    if (next) {
+      const at = line.indexOf(next.literal, pos);
+      if (at === -1) return null;
+      value = line.slice(pos, at);
+      pos = at + next.literal.length;
+    } else {
+      value = line.slice(pos);
+      pos = line.length;
+    }
+    value = value.trim();
+    if (!value) return null;
+    if (key === 'passed' || key === 'failed') {
+      if (!/^\d+$/.test(value) || !Number.isSafeInteger(Number(value))) return null;
+      captures[key] = Number(value);
+    } else captures[key] = value;
+  }
+  return captures;
+}
+
+/**
+ * Read a custom test runner's output with the repository's literal templates.
+ * Pure, regex-free on repository text and linear in the input: each line is
+ * capped, the scan is bounded, and each placeholder captures up to the first
+ * occurrence of the literal that follows it.
+ */
+export function parseCustomTestOutput(text, testOutput) {
+  const out = { failures: [], summaryPassed: 0, summaryFailed: 0, summaries: 0, truncated: false };
+  const failureTokens = parseTemplate(testOutput?.failureLine);
+  const summaryTokens = parseTemplate(testOutput?.summaryLine);
+  if (!failureTokens || !summaryTokens) return out;
+  let input = typeof text === 'string' ? text : '';
+  if (input.length > CUSTOM_MAX_SCAN_CHARS) {
+    input = input.slice(0, CUSTOM_MAX_SCAN_CHARS);
+    out.truncated = true;
+  }
+  for (const rawLine of input.split('\n')) {
+    let line = rawLine.length > CUSTOM_MAX_LINE_CHARS ? rawLine.slice(0, CUSTOM_MAX_LINE_CHARS) : rawLine;
+    if (line.endsWith('\r')) line = line.slice(0, -1);
+    line = stripTerminalControls(line);
+    const failure = matchTemplateLine(line, failureTokens);
+    if (failure && failure.name !== undefined) {
+      out.failures.push(failure.file !== undefined ? `${failure.file} :: ${failure.name}` : failure.name);
+      continue;
+    }
+    const summary = matchTemplateLine(line, summaryTokens);
+    if (summary && summary.passed !== undefined && summary.failed !== undefined) {
+      out.summaries += 1;
+      out.summaryPassed += summary.passed;
+      out.summaryFailed += summary.failed;
+    }
+  }
+  return out;
+}
+
+function tolerateCustomFailures(result, requested, testOutput) {
+  const joined = [result?.stdout, result?.stderr].filter((part) => typeof part === 'string' && part).join('\n');
+  const parsed = parseCustomTestOutput(joined, testOutput);
+  const reject = (reason, extra = {}) => ({ pass: false, reason, ...extra });
+  if (parsed.truncated) return reject('truncated');
+  if (!parsed.summaries) return reject('incomplete-output');
+  if (!parsed.failures.length || parsed.summaryFailed !== parsed.failures.length) return reject('unnamed-failures');
+  const toleratedKeys = new Set(requested.map(collapseFailureName));
+  const failingKeys = new Set(parsed.failures.map(collapseFailureName));
+  const untolerated = parsed.failures.filter((name) => !toleratedKeys.has(collapseFailureName(name))).slice(0, 10);
+  if (untolerated.length) return reject('untolerated-failures', { untolerated });
+  if (!(parsed.summaryPassed > 0)) return reject('nothing-passed');
+  return {
+    pass: true,
+    tolerated: requested.filter((name) => failingKeys.has(collapseFailureName(name))),
+    unused: requested.filter((name) => !failingKeys.has(collapseFailureName(name))),
+    format: 'repo-testOutput',
+  };
+}
+
 /**
  * Decide whether a FAILED applyThenVerify run may still count as a pass because
  * the caller named its failures as known environment-only ones (a test that
@@ -114,12 +228,13 @@ const collapseFailureName = (name) => String(name).replace(/\s+/g, ' ').trim();
  * the caller, no failure is unnamed, and at least one test passed. Anything
  * else keeps the failure and reports why the tolerance was not applied.
  */
-export function tolerateFailures(result, tolerate, { roots = [] } = {}) {
+export function tolerateFailures(result, tolerate, { roots = [], testOutput } = {}) {
   const requested = Array.isArray(tolerate)
     ? tolerate.filter((name) => typeof name === 'string' && name.trim()).map((name) => name.trim())
     : [];
   if (!requested.length) return { pass: false, reason: 'no-tolerance-list' };
   if (!Number.isInteger(result?.code) || result.code === 0) return { pass: false, reason: 'not-a-failing-run' };
+  if (testOutput) return tolerateCustomFailures(result, requested, testOutput);
   const collector = createFailureCollector({ roots });
   for (const [stream, chunk] of [
     ['stdout', result?.stdout],
@@ -229,6 +344,7 @@ export function publicApplyVerify(record) {
     const list = names(record[key]);
     if (list?.length) out[key] = list;
   }
+  if (record.toleranceFormat === 'repo-testOutput' || record.toleranceFormat === 'builtin') out.toleranceFormat = record.toleranceFormat;
   if (typeof record.toleranceRejected === 'string') out.toleranceRejected = text(record.toleranceRejected, MAX_TOLERANCE_REJECTED);
   return out;
 }

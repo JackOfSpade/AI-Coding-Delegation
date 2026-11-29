@@ -28,6 +28,7 @@ import {
   resolveVerifierInterpreters,
   verifierPythonStatus,
 } from './verify-interpreter.mjs';
+import { resolveVerifierDeveloperDir, verifierSwiftStatus } from './verify-developer-dir.mjs';
 import { snapshotWorkingTree, diffTrees, diffTreeFiles, git as snapshotGit } from './git-snapshot.mjs';
 import {
   createIsolatedWorktree,
@@ -956,6 +957,7 @@ export function createCore({ store, runner, worker, snapshots, leases, config = 
                     ...deps,
                     ...pythonDeps(deps, python),
                     verifierPython: python,
+                    verifierSwift: verifierSwiftStatus(root),
                     workingTree: workingTreeStatus(root),
                   };
                 }),
@@ -1257,6 +1259,11 @@ export function createCore({ store, runner, worker, snapshots, leases, config = 
               allowlist: loaded.config.verifier?.interpreterRoots ?? [],
             })
           : undefined;
+      // A declared Xcode developer dir is validated the same way, before any job.
+      const developer =
+        input.verifierDeveloperDir !== undefined && !reportMode
+          ? resolveVerifierDeveloperDir(input.verifierDeveloperDir, { repoPath: state.repoPath })
+          : undefined;
       const requireSandbox = reportMode
         ? false
         : input.requireSandbox === true || (!!testCommand && (!callerTest || !unsafePolicyOnlyVerifier));
@@ -1293,6 +1300,7 @@ export function createCore({ store, runner, worker, snapshots, leases, config = 
           denyRead: [...new Set([...(input.denyRead || []), ...(loaded.repoConfig.denyRead || [])])],
           verifierInterpreter: interpreter?.declared,
           verifierInterpreterRoots: interpreter?.roots,
+          verifierDeveloperDir: developer?.developerDir,
           // Server configuration only: a caller cannot loosen the thresholds.
           verifierDuration: reportMode ? undefined : verifierDurationConfig(loaded.config.verifier),
           verifierLoopback: !reportMode && loaded.config.verifier?.allowLoopback === true ? true : undefined,
@@ -1663,6 +1671,17 @@ export function createCore({ store, runner, worker, snapshots, leases, config = 
       validateJobId(id);
       validateExplicitRepoPath(opts.repoPath);
       const state = await knownStateForJob(id, opts.repoPath);
+      // Read the repository's custom test-output templates BEFORE the diff is
+      // applied: a job diff that edits .offload.json must not change the format
+      // used to judge that same diff.
+      let applyThenVerifyTestOutput;
+      if (opts.applyThenVerify !== undefined && opts.applyThenVerifyTolerate !== undefined) {
+        try {
+          applyThenVerifyTestOutput = loadRepoConfig(state.repoPath).repoConfig?.testOutput;
+        } catch {
+          applyThenVerifyTestOutput = undefined;
+        }
+      }
       return state.manager.apply(id, {
         apply: opts.apply ?? false,
         verifiedBy: opts.verifiedBy,
@@ -1673,6 +1692,7 @@ export function createCore({ store, runner, worker, snapshots, leases, config = 
               ...(opts.applyThenVerifyTimeoutSec !== undefined ? { applyThenVerifyTimeoutSec: opts.applyThenVerifyTimeoutSec } : {}),
               ...(opts.applyThenVerifyIn !== undefined ? { applyThenVerifyIn: opts.applyThenVerifyIn } : {}),
               ...(opts.applyThenVerifyTolerate !== undefined ? { applyThenVerifyTolerate: opts.applyThenVerifyTolerate } : {}),
+              ...(applyThenVerifyTestOutput ? { applyThenVerifyTestOutput } : {}),
               ...(opts.unsafePolicyOnlyVerifier !== undefined ? { unsafePolicyOnlyVerifier: opts.unsafePolicyOnlyVerifier } : {}),
               ...(opts.signal ? { signal: opts.signal } : {}),
             }

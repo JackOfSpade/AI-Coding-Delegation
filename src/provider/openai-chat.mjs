@@ -33,8 +33,55 @@ export const providerFailureReason = (message) => {
 };
 export const safeProviderFailureReason = (value) => (typeof value === 'string' && PROVIDER_FAILURE_REASON.test(value) ? value : undefined);
 
+// A provider-defined error type/code is kept only when it is a short slug, and
+// the hint only from our own closed vocabulary. Never free provider text.
+const PROVIDER_ERROR_SLUG = /^[A-Za-z][A-Za-z0-9_.:-]{0,63}$/;
+export const PROVIDER_FAILURE_HINTS = Object.freeze([
+  'usage_limit',
+  'credit_wording',
+  'context_length',
+  'thinking_block',
+  'tool_pairing',
+  'cache_control',
+  'request_size',
+]);
+export const safeProviderErrorSlug = (value) => (typeof value === 'string' && PROVIDER_ERROR_SLUG.test(value) ? value : undefined);
+export const safeProviderFailureHint = (value) => (PROVIDER_FAILURE_HINTS.includes(value) ? value : undefined);
+
+/**
+ * Details of a parsed provider error body: the provider's own error type and
+ * code (validated slugs) and a closed-vocabulary hint computed from the message
+ * with our own patterns. The message text itself is never returned.
+ */
+export function providerErrorDetails(body, { exhausted = false, status } = {}) {
+  // Details are recorded only for a non-retryable client error (4xx except
+  // 429) and for every credit_exhausted classification.
+  const clientError = Number.isSafeInteger(status) && status >= 400 && status < 500 && status !== 429;
+  if (!exhausted && !clientError) return {};
+  const error = body && typeof body === 'object' ? body.error : undefined;
+  if (!error || typeof error !== 'object') return {};
+  const details = {};
+  const errorType = safeProviderErrorSlug(error.type);
+  if (errorType) details.errorType = errorType;
+  const errorCode = safeProviderErrorSlug(error.code);
+  if (errorCode) details.errorCode = errorCode;
+  const message = typeof error.message === 'string' ? error.message.slice(0, 4096) : '';
+  if (!exhausted && /\b(usage limits?|spend(ing)? limits?)\b/i.test(message)) details.hint = 'usage_limit';
+  else if (!exhausted && /\b(credit|balance|billing|quota|insufficient[_ ]funds|payment)\b/i.test(message)) details.hint = 'credit_wording';
+  else if (/\b(prompt is too long|context (window|length)|maximum context|too many tokens)\b/i.test(message))
+    details.hint = 'context_length';
+  else if (/\b(thinking|redacted_thinking|signature)\b/i.test(message)) details.hint = 'thinking_block';
+  else if (/\b(tool_use|tool_result|tool_use_id|tool_call_id|tool calls?)\b/i.test(message)) details.hint = 'tool_pairing';
+  else if (/\bcache_control\b/i.test(message)) details.hint = 'cache_control';
+  else if (/\b(too large|too many|exceeds? the maximum|maximum of \d+)\b/i.test(message)) details.hint = 'request_size';
+  return details;
+}
+
 export class ProviderError extends Error {
-  constructor(message = 'Provider request failed', { status, retryable = false, kind = 'request', attempts, timeoutMs } = {}) {
+  constructor(
+    message = 'Provider request failed',
+    { status, retryable = false, kind = 'request', attempts, timeoutMs, errorType, errorCode, hint } = {},
+  ) {
     super(message);
     this.name = 'ProviderError';
     this.status = status;
@@ -62,6 +109,12 @@ export class ProviderError extends Error {
     if (Number.isSafeInteger(attempts) && attempts > 0 && attempts <= 16) this.attempts = attempts;
     if (this.kind === 'attempt_timeout' && Number.isSafeInteger(timeoutMs) && timeoutMs >= 30_000 && timeoutMs <= 600_000)
       this.timeoutMs = timeoutMs;
+    const safeType = safeProviderErrorSlug(errorType);
+    if (safeType) this.errorType = safeType;
+    const safeCode = safeProviderErrorSlug(errorCode);
+    if (safeCode) this.errorCode = safeCode;
+    const safeHint = safeProviderFailureHint(hint);
+    if (safeHint) this.hint = safeHint;
   }
 }
 
@@ -86,6 +139,12 @@ export function providerFailure(error) {
     result.status = error.status;
   const reason = safeProviderFailureReason(error.reason);
   if (reason) result.reason = reason;
+  const errorType = safeProviderErrorSlug(error.errorType);
+  if (errorType) result.errorType = errorType;
+  const errorCode = safeProviderErrorSlug(error.errorCode);
+  if (errorCode) result.errorCode = errorCode;
+  const hint = safeProviderFailureHint(error.hint);
+  if (hint) result.hint = hint;
   return result;
 }
 // Remove the listener on both paths. Retries can be numerous and long-lived;
@@ -292,20 +351,28 @@ export function normalizeUsage(usage) {
 }
 
 const OPENAI_CREDIT_CODES = new Set(['credit_balance_exhausted', 'insufficient_quota']);
+// Client errors whose envelope can explain a non-retryable refusal.
+const ERROR_DETAIL_STATUSES = new Set([400, 402, 404, 409, 413, 422]);
 // Only the explicit error envelope qualifies; the body is read within a small
 // bound and is never retained or echoed.
-export async function openAICreditExhausted(response, signal) {
+export async function readErrorBody(response, signal) {
   try {
-    const error = (await readJsonAbortable(response.body, { signal, maxBytes: 65_536 }))?.error;
-    return (
-      Boolean(error) &&
-      typeof error === 'object' &&
-      !Array.isArray(error) &&
-      (OPENAI_CREDIT_CODES.has(error.code) || error.type === 'insufficient_quota')
-    );
+    return await readJsonAbortable(response.body, { signal, maxBytes: 65_536 });
   } catch {
-    return false;
+    return undefined;
   }
+}
+export function openAICreditBody(body) {
+  const error = body?.error;
+  return (
+    Boolean(error) &&
+    typeof error === 'object' &&
+    !Array.isArray(error) &&
+    (OPENAI_CREDIT_CODES.has(error.code) || error.type === 'insufficient_quota')
+  );
+}
+export async function openAICreditExhausted(response, signal) {
+  return openAICreditBody(await readErrorBody(response, signal));
 }
 
 function billableChatUsage(chunks, { openai, requestModel }) {
@@ -510,19 +577,26 @@ export async function collectAttempts({
       // Provider response bodies may contain an echoed prompt, credentials,
       // or other untrusted data.  Never put them in an error/log path.
       if (!response.ok) {
-        if (isOpenAIEndpoint(baseUrl) && [400, 402, 429].includes(response.status)) {
-          if (await openAICreditExhausted(response, controller.signal))
-            throw new ProviderError('OpenAI API credit is exhausted', {
-              status: response.status,
-              kind: 'credit_exhausted',
-              retryable: false,
-            });
-        }
+        // Only request-shaped client errors carry a diagnosable envelope (and an
+        // OpenAI 429 may carry a credit code); the bounded body is reduced to
+        // validated details and never retained. Authentication and server
+        // failures stay cancelled unread.
+        const readable =
+          ERROR_DETAIL_STATUSES.has(response.status) || (isOpenAIEndpoint(baseUrl) && [400, 402, 429].includes(response.status));
+        const body = readable ? await readErrorBody(response, controller.signal) : undefined;
+        if (isOpenAIEndpoint(baseUrl) && [400, 402, 429].includes(response.status) && openAICreditBody(body))
+          throw new ProviderError('OpenAI API credit is exhausted', {
+            status: response.status,
+            kind: 'credit_exhausted',
+            retryable: false,
+            ...providerErrorDetails(body, { exhausted: true, status: response.status }),
+          });
         bestEffort(() => response.body?.cancel?.());
         throw new ProviderError(`Chat request failed (HTTP ${response.status})`, {
           status: response.status,
           retryable: response.status === 429 || response.status >= 500,
           kind: 'http',
+          ...providerErrorDetails(body, { status: response.status }),
         });
       }
       return await readBody(response.body, controller.signal);

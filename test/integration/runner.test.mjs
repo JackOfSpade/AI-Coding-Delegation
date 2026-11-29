@@ -206,7 +206,7 @@ test('runner honors pre-abort and compiles globs to static sandbox roots', async
   const relativeGit = macosProfile({ repoPath: '/repo', gitDir: '.git', writablePaths: ['src/**'], denyRead: ['.env*'] });
   assert.match(relativeGit, /subpath "\/repo\/\.git"/);
   assert.match(relativeGit, /literal "\/repo\/\.git"/);
-  assert.ok(relativeGit.includes('^[/]repo[/]src[/].*$'));
+  assert.ok(relativeGit.includes('^[/]repo[/]src([/].*)?$'));
   const readOnlyParent = macosProfile({ repoPath: '/repo', readablePaths: ['/private/var/offload-worktree-parent'] });
   assert.match(readOnlyParent, /allow file-read\* \(subpath "\/private\/var\/offload-worktree-parent"\)/);
   assert.doesNotMatch(readOnlyParent, /allow file-write\* \(subpath "\/private\/var\/offload-worktree-parent"\)/);
@@ -244,7 +244,7 @@ test('runner honors pre-abort and compiles globs to static sandbox roots', async
   );
   assert.doesNotMatch(broad, /\(\?[:=]/, 'Seatbelt path filters never rely on unsupported non-capturing groups or lookarounds');
   const unicodeRoot = macosProfile({ repoPath: '/tmp/Grüße#~', writablePaths: ['src/**'] });
-  assert.ok(unicodeRoot.includes('^[/]tmp[/]Grüße#~[/]src[/].*$'));
+  assert.ok(unicodeRoot.includes('^[/]tmp[/]Grüße#~[/]src([/].*)?$'));
   assert.throws(() => macosProfile({ repoPath: '/repo\nforged', writablePaths: [] }), /control characters/);
 });
 test('case-insensitive deny glob compiler never narrows bracket-class matches', () => {
@@ -546,7 +546,7 @@ test('required macOS sandbox refuses a failed exact profile before spawning a wo
           // Native cwd/temp I/O stays on the host. Only this simulated Darwin
           // profile receives POSIX fixtures, with its real scope preserved.
           compiledProfile = macosProfile({ ...input, repoPath: '/repo', gitDir: '/repo/.git', tempPath: '/private/tmp/probe' });
-          assert.ok(compiledProfile.includes('(allow file-write* (regex #"^[/]repo[/]src[/].*$"))'));
+          assert.ok(compiledProfile.includes('(allow file-write* (regex #"^[/]repo[/]src([/].*)?$"))'));
           return compiledProfile;
         },
         sandboxProbe(platform, profile) {
@@ -785,6 +785,69 @@ test('macOS sandbox blocks out-of-scope and git writes', { skip: !sandboxAvailab
   assert.notEqual(gitWrite.code, 0);
   assert.equal(allowed.code, 0, allowed.stderr);
 });
+test(
+  'a dir/** write scope lets a tool create the missing directory itself, SwiftPM-style, and nothing beside it',
+  { skip: !sandboxAvailable() },
+  async (t) => {
+    const dir = await mkdtemp(`${tmpdir()}/offload-macos-build-`);
+    t.after(() => rm(dir, { recursive: true, force: true }));
+    // SwiftPM creates .build, then .build/repositories, then writes into it; a checkout has no .build yet.
+    const nested = await runCommand('mkdir .build && mkdir .build/repositories && printf ok > .build/repositories/state.json', {
+      cwd: dir,
+      writablePaths: ['.build/**'],
+    });
+    assert.equal(nested.code, 0, nested.stderr);
+    assert.equal(await readFile(join(dir, '.build', 'repositories', 'state.json'), 'utf8'), 'ok');
+    // The directory node is the only addition: a sibling with the same prefix stays denied.
+    const sibling = await runCommand('mkdir .build-other', { cwd: dir, writablePaths: ['.build/**'] });
+    assert.notEqual(sibling.code, 0);
+    const prefixFile = await runCommand('touch .buildx', { cwd: dir, writablePaths: ['.build/**'] });
+    assert.notEqual(prefixFile.code, 0);
+  },
+);
+test('a dir/** scope compiles to the directory node plus its descendants; other globs are unchanged', () => {
+  const profile = macosProfile({
+    repoPath: '/repo',
+    gitDir: '/repo/.git',
+    tempPath: '/private/tmp/probe',
+    writablePaths: ['.build/**', 'src/*.js', '**'],
+  });
+  assert.ok(profile.includes('(allow file-write* (regex #"^[/]repo[/][.]build([/].*)?$"))'), profile);
+  assert.ok(profile.includes('(allow file-write* (regex #"^[/]repo[/]src[/][^/]*[.]js$"))'));
+  assert.ok(profile.includes('(allow file-write* (regex #"^[/]repo[/].*$"))'));
+});
+const XCODE_DEVELOPER = '/Applications/Xcode.app/Contents/Developer';
+const XCODE_XCTEST = `${XCODE_DEVELOPER}/Platforms/MacOSX.platform/Developer/Library/Frameworks/XCTest.framework`;
+test(
+  'a granted developer dir lets a sandboxed verifier run the Xcode toolchain and see XCTest; without it Xcode is unreadable',
+  { skip: (!sandboxAvailable() && MACOS_SANDBOX_SKIP_REASON) || (!existsSync(XCODE_XCTEST) && 'requires Xcode with XCTest') },
+  async (t) => {
+    const dir = await mkdtemp(`${tmpdir()}/offload-macos-xcode-`);
+    t.after(() => rm(dir, { recursive: true, force: true }));
+    const granted = await runCommand(
+      'printf "%s\\n" "$DEVELOPER_DIR"; test -d "$DEVELOPER_DIR/Platforms/MacOSX.platform/Developer/Library/Frameworks/XCTest.framework" && xcrun swift --version',
+      {
+        cwd: dir,
+        requireSandbox: true,
+        developerDir: XCODE_DEVELOPER,
+        timeoutSec: 120,
+      },
+    );
+    assert.equal(granted.code, 0, granted.stdout + granted.stderr);
+    assert.equal(granted.stdout.split('\n')[0], XCODE_DEVELOPER);
+    assert.match(granted.stdout, /Apple Swift version/);
+    assert.doesNotMatch(granted.stdout + granted.stderr, /license/i);
+    const denied = await runCommand(`ls "${XCODE_DEVELOPER}"`, { cwd: dir, requireSandbox: true, timeoutSec: 60 });
+    assert.notEqual(denied.code, 0);
+    const write = await runCommand(`touch "${XCODE_DEVELOPER}/offload-probe"`, {
+      cwd: dir,
+      requireSandbox: true,
+      developerDir: XCODE_DEVELOPER,
+      timeoutSec: 60,
+    });
+    assert.notEqual(write.code, 0, 'the grant is read and exec only');
+  },
+);
 test('macOS sandbox broad writable scope cannot overwrite protected secrets or future policy', { skip: !sandboxAvailable() }, async (t) => {
   const dir = await mkdtemp(`${tmpdir()}/offload-macos-protected-write-`);
   t.after(() => rm(dir, { recursive: true, force: true }));

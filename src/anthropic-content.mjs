@@ -3,6 +3,7 @@
 // protocol state separate from Offload's portable text/tool-call transcript:
 // DeepSeek can ignore it, while the Anthropic adapter can reconstruct its
 // native content array without exposing arbitrary provider objects.
+import { createHash } from 'node:crypto';
 import { plainObject } from './plain-object.mjs';
 import { MAX_MESSAGE_CHARS, MAX_TOOL_ARGUMENT_CHARS, validToolIdentifier } from './transcript-limits.mjs';
 
@@ -85,4 +86,25 @@ export function anthropicContentMatchesAssistant(value, { content, tool_calls: t
       block.name === toolCalls[index]?.function?.name &&
       block.input === toolCalls[index]?.function?.arguments,
   );
+}
+
+// Anthropic binds each thinking signature to the exact conversation that
+// preceded it. Offload elides old tool output in place, which rewrites that
+// prefix; a block whose prefix has since changed must not be replayed. The
+// fingerprint names which earlier tool results were elided in the request that
+// produced an assistant turn; the adapter keeps that turn's thinking only while
+// the current transcript still has exactly that elided set before it.
+export const THINKING_PREFIX_PATTERN = /^[0-9a-f]{16}$/;
+export const validThinkingPrefix = (value) => typeof value === 'string' && THINKING_PREFIX_PATTERN.test(value);
+export const hasAnthropicThinking = (value) =>
+  Array.isArray(value) && value.some((block) => block?.type === 'thinking' || block?.type === 'redacted_thinking');
+export function thinkingPrefixFingerprint(messages, end = messages?.length ?? 0) {
+  const elided = [];
+  const limit = Math.min(end, Array.isArray(messages) ? messages.length : 0);
+  for (let index = 0; index < limit; index += 1)
+    if (messages[index]?.role === 'tool' && messages[index].elided === true) elided.push(index);
+  return createHash('sha256')
+    .update(`offload-thinking-prefix-v1:${elided.join(',')}`)
+    .digest('hex')
+    .slice(0, 16);
 }

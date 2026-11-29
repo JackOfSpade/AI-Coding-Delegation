@@ -3,6 +3,7 @@ import {
   anthropicContentMatchesAssistant,
   cloneAnthropicContent,
   validAnthropicContent,
+  validThinkingPrefix,
 } from '../anthropic-content.mjs';
 import { cloneOpenAIReasoning, openAIReasoningChars, validOpenAIReasoning } from '../openai-reasoning.mjs';
 import { MAX_MESSAGE_CHARS, MAX_TOOL_ARGUMENT_CHARS, MAX_TOOL_CALLS, validToolIdentifier } from '../transcript-limits.mjs';
@@ -343,6 +344,7 @@ function cloneMessage(message, { includeElided = false } = {}) {
       content: message.content,
       ...(message.reasoning_content !== undefined ? { reasoning_content: message.reasoning_content } : {}),
       ...(message.anthropic_content !== undefined ? { anthropic_content: cloneAnthropicContent(message.anthropic_content) } : {}),
+      ...(message.thinking_prefix !== undefined ? { thinking_prefix: message.thinking_prefix } : {}),
       ...(message.openai_reasoning !== undefined ? { openai_reasoning: cloneOpenAIReasoning(message.openai_reasoning) } : {}),
       ...(message.tool_calls !== undefined
         ? {
@@ -385,6 +387,8 @@ function validateMessageShape(message) {
       !boundedText(message.content) ||
       (message.reasoning_content !== undefined && message.reasoning_content !== null && !boundedText(message.reasoning_content)) ||
       (message.anthropic_content !== undefined && !validAnthropicContent(message.anthropic_content)) ||
+      (message.thinking_prefix !== undefined &&
+        (message.anthropic_content === undefined || !validThinkingPrefix(message.thinking_prefix))) ||
       (message.openai_reasoning !== undefined && !validOpenAIReasoning(message.openai_reasoning))
     )
       throw new Error('Conversation transcript has an invalid role or assistant content');

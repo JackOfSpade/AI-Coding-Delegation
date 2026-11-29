@@ -379,6 +379,60 @@ test('cancelled-by-user and provider-failure are context, never grounds for a pr
   }
 });
 
+test('provider hints raise their own signals and the provider-failure evidence names the error type', () => {
+  const failedWith = (hint) =>
+    deriveSignals(
+      [
+        job('a', {
+          status: 'FAILED',
+          costUsd: 0.5,
+          providerFailure: { kind: 'http', status: 400, errorType: 'invalid_request_error', hint },
+        }),
+      ],
+      { nowMs: NOW },
+    );
+  const credit = failedWith('credit_wording');
+  assert.deepEqual(
+    credit.map((signal) => signal.code),
+    ['provider-failure:http', 'unrecognised-credit-signal'],
+  );
+  assert.match(credit[0].evidence, /provider http \(invalid_request_error\) failure/);
+  const usage = failedWith('usage_limit');
+  assert.deepEqual(
+    usage.map((signal) => [signal.code, signal.attributable]),
+    [
+      ['provider-failure:http', false],
+      ['provider-usage-limit', false],
+    ],
+  );
+  assert.match(usage[1].evidence, /usage_limit/);
+  for (const hint of ['tool_pairing', 'thinking_block', 'cache_control']) {
+    const signals = failedWith(hint);
+    assert.deepEqual(
+      signals.map((signal) => [signal.code, signal.attributable]),
+      [
+        ['provider-failure:http', false],
+        ['provider-rejected-transcript', true],
+      ],
+      hint,
+    );
+    assert.match(signals[1].evidence, new RegExp(`hint ${hint}`));
+  }
+  for (const hint of ['context_length', 'request_size', undefined])
+    assert.deepEqual(
+      failedWith(hint).map((signal) => signal.code),
+      ['provider-failure:http'],
+      String(hint),
+    );
+  const result = buildRetrospective({
+    jobs: [job('a', { status: 'FAILED', costUsd: 0.5, providerFailure: { kind: 'http', status: 400, hint: 'tool_pairing' } })],
+    health: healthy,
+    nowMs: NOW,
+    maintainerRoot: ROOT,
+  });
+  assert.equal(result.maintainerPromptWarranted, true);
+});
+
 test('a thin brief is not an Offload defect: weak code, a failing suite and repair rounds raise nothing', () => {
   const weak = [
     job('a', { status: 'VERIFY_FAILED', verify: { verdict: 'FAIL' }, rounds: 2, turns: 40, costUsd: 0.9 }),

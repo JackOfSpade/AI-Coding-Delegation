@@ -4,6 +4,7 @@ import {
   applyVerifyTail,
   classifyApplyVerifyRun,
   normalizeApplyVerify,
+  parseCustomTestOutput,
   publicApplyVerify,
   tolerateFailures,
 } from '../../src/apply-verify.mjs';
@@ -316,4 +317,97 @@ test('publicApplyVerify exposes the tolerance fields and keeps them bounded', ()
       toleranceUntolerated: ['three'],
     },
   );
+});
+
+const customOutput = { failureLine: 'FAIL {file} :: {name}:', summaryLine: '[TEST RUNNER] {passed} passed, {failed} failed' };
+const customName = 'scripts/tests/research-gate.js :: research gate [6 resume-job-source native resume]';
+const customFailureLine =
+  'FAIL scripts/tests/research-gate.js :: research gate [6 resume-job-source native resume]: AssertionError [ERR_ASSERTION]: expected native';
+const customSample = (summary = '[TEST RUNNER] 263 passed, 1 failed') =>
+  [
+    '[TEST RUNNER] Deterministic smoke tests (2 groups)',
+    'PASS scripts/tests/platform-profiles.js (5/5 tests)',
+    customFailureLine,
+    'FAIL scripts/tests/research-gate.js (5/6 tests)',
+    summary,
+    '',
+  ].join('\n');
+
+test('parseCustomTestOutput reads the real-case sample and ignores the group FAIL line', () => {
+  assert.deepEqual(parseCustomTestOutput(customSample(), customOutput), {
+    failures: [customName],
+    summaryPassed: 263,
+    summaryFailed: 1,
+    summaries: 1,
+    truncated: false,
+  });
+});
+
+test('parseCustomTestOutput sums several summary lines and names failures without {file} by name alone', () => {
+  const text = `${customSample('[TEST RUNNER] 10 passed, 1 failed')}[TEST RUNNER] 5 passed, 0 failed\n`;
+  const parsed = parseCustomTestOutput(text, customOutput);
+  assert.equal(parsed.summaries, 2);
+  assert.equal(parsed.summaryPassed, 15);
+  assert.equal(parsed.summaryFailed, 1);
+  const bare = parseCustomTestOutput('FAIL widget breaks: boom\n', { failureLine: 'FAIL {name}:', summaryLine: customOutput.summaryLine });
+  assert.deepEqual(bare.failures, ['widget breaks']);
+});
+
+test('tolerateFailures with testOutput tolerates the named failure and reports the repo format', () => {
+  assert.deepEqual(tolerateFailures(failingStdout(customSample()), [customName], { testOutput: customOutput }), {
+    pass: true,
+    tolerated: [customName],
+    unused: [],
+    format: 'repo-testOutput',
+  });
+});
+
+test('tolerateFailures with testOutput rejects an unlisted name and reports the real one', () => {
+  assert.deepEqual(tolerateFailures(failingStdout(customSample()), ['some other test'], { testOutput: customOutput }), {
+    pass: false,
+    reason: 'untolerated-failures',
+    untolerated: [customName],
+  });
+});
+
+test('tolerateFailures with testOutput rejects unnamed, incomplete, and empty runs', () => {
+  const reason = (result, extra = {}) => tolerateFailures(result, [customName], { testOutput: customOutput, ...extra });
+  assert.deepEqual(reason(failingStdout(customSample('[TEST RUNNER] 262 passed, 2 failed'))), { pass: false, reason: 'unnamed-failures' });
+  assert.deepEqual(reason(failingStdout('[TEST RUNNER] Exited before the summary: a test never settled\n')), {
+    pass: false,
+    reason: 'incomplete-output',
+  });
+  assert.deepEqual(reason(failingStdout(customSample('[TEST RUNNER] 0 passed, 1 failed'))), { pass: false, reason: 'nothing-passed' });
+  assert.deepEqual(reason({ code: 0, stdout: customSample(), stderr: '' }), { pass: false, reason: 'not-a-failing-run' });
+  // A summary without any named failure line cannot be matched against the list.
+  assert.deepEqual(reason(failingStdout('[TEST RUNNER] 5 passed, 1 failed\n')), { pass: false, reason: 'unnamed-failures' });
+});
+
+test('tolerateFailures with testOutput reads failure lines from stderr and the summary from stdout', () => {
+  const result = { code: 1, stdout: '[TEST RUNNER] 263 passed, 1 failed\n', stderr: `${customFailureLine}\n` };
+  assert.deepEqual(tolerateFailures(result, [customName], { testOutput: customOutput }), {
+    pass: true,
+    tolerated: [customName],
+    unused: [],
+    format: 'repo-testOutput',
+  });
+});
+
+test('parseCustomTestOutput handles a pathological 4096-character line in linear time', () => {
+  const line = 'FAIL x :: '.repeat(410).slice(0, 4096);
+  assert.equal(line.length, 4096);
+  const start = performance.now();
+  const parsed = parseCustomTestOutput(`${line}\n${line}\n[TEST RUNNER] 1 passed, 2 failed\n`, customOutput);
+  const elapsed = performance.now() - start;
+  assert.ok(elapsed < 500, `took ${elapsed}ms`);
+  assert.equal(parsed.summaries, 1);
+  assert.equal(parsed.truncated, false);
+});
+
+test('without testOutput the same sample is still not tolerated by the builtin parser', () => {
+  const result = tolerateFailures(failingStdout(customSample()), [customName]);
+  assert.equal(result.pass, false);
+  assert.equal(Object.hasOwn(result, 'format'), false);
+  // The builtin parser reads only the group line, so the custom name is never matched.
+  assert.deepEqual(result, { pass: false, reason: 'untolerated-failures', untolerated: ['package scripts/tests/research-gate.js'] });
 });

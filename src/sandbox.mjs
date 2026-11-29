@@ -24,6 +24,10 @@ const CAP = 256 * 1024;
 const SANDBOX_EXECUTABLE = '/usr/bin/sandbox-exec';
 const MACOS_SHELL_SELECTOR = '/private/var/select/sh';
 const COMMAND_LINE_TOOLS = '/Library/Developer/CommandLineTools';
+// Xcode records the accepted license here. It holds version numbers, no
+// credential; without it xcrun refuses with "You have not agreed to the Xcode
+// license agreements". Readable only when a developer dir is granted.
+export const XCODE_LICENSE_RECORD = '/Library/Preferences/com.apple.dt.Xcode.plist';
 // `/usr/local` and `/opt/homebrew` are broadly readable for interpreters and
 // libraries.  Their etc trees are host configuration, however, and `/Library`
 // includes machine credentials and management policy.  These denies appear
@@ -38,6 +42,19 @@ export const MACOS_HOST_CONFIG_DENY = Object.freeze([
   '/Library/Security',
 ]);
 const denyPath = (kind, path) => [`(deny file-${kind}* (literal ${q(path)}))`, `(deny file-${kind}* (subpath ${q(path)}))`];
+/**
+ * The tree a developer dir needs: the whole `.app` bundle for an Xcode
+ * `…/Xcode.app/Contents/Developer` (its toolchains reach SharedFrameworks and
+ * PlugIns beside Developer), or the Command Line Tools directory itself.
+ */
+export function developerRootOf(developerDir) {
+  if (typeof developerDir !== 'string' || !posix.isAbsolute(developerDir)) throw new TypeError('developerDir must be an absolute path');
+  const normalized = posix.resolve(developerDir);
+  const bundle = /^(\/.+?\.app)\/Contents\/Developer$/.exec(normalized);
+  if (bundle) return bundle[1];
+  if (normalized === COMMAND_LINE_TOOLS) return normalized;
+  throw new TypeError('developerDir must be an Xcode …/Contents/Developer directory or the Command Line Tools');
+}
 export function scrubEnv(env = process.env, { home, temp, platform = process.platform } = {}) {
   const result = {};
   const windows = platform === 'win32';
@@ -259,7 +276,12 @@ function sandboxGlobFilter(kind, repoPath, value) {
   const absolute = isAbsolute(raw) ? resolve(raw) : resolve(root, raw);
   const rel = relative(root, absolute).replaceAll('\\', '/');
   if (!rel || rel.startsWith('../') || rel === '..') throw new TypeError(`sandbox path is outside repository: ${value}`);
-  const source = seatbeltGlobSource(normalizePath(rel));
+  const normalized = normalizePath(rel);
+  // `dir/**` names everything under dir, and a tool that owns such a scope
+  // (SwiftPM's `.build`, a cache directory) first creates dir itself. Allow
+  // that directory node too, so the scope works from a checkout that lacks it.
+  const tree = normalized.endsWith('/**') && !normalized.slice(0, -3).includes('**') ? normalized.slice(0, -3) : null;
+  const source = tree ? `${seatbeltGlobSource(tree)}([/].*)?` : seatbeltGlobSource(normalized);
   return `(${kind} file-write* (regex #"^${seatbeltString(seatbeltLiteral(root))}[/]${seatbeltString(source)}$"))`;
 }
 function denyFilter(kind, repoPath, pattern) {
@@ -311,6 +333,7 @@ export function macosProfile({
   cachePaths = [],
   interpreterPaths = [],
   interpreterMetadataPaths = [],
+  developerRoot,
   allowNetwork = false,
   allowTempSockets = false,
   allowLoopback = false,
@@ -384,6 +407,15 @@ export function macosProfile({
     if (!isAbsolute(value)) throw new TypeError('sandbox interpreter paths must be absolute');
     return resolve(value);
   });
+  // A server-validated Xcode or Command Line Tools installation (see
+  // verify-developer-dir.mjs) is granted like an interpreter root: read and
+  // exec, never write, credential conventions re-anchored at it.
+  if (developerRoot !== undefined && (typeof developerRoot !== 'string' || !isAbsolute(developerRoot)))
+    throw new TypeError('sandbox developer root must be an absolute path');
+  if (developerRoot !== undefined) {
+    seatbeltPath(developerRoot);
+    resolvedInterpreter.push(resolve(developerRoot));
+  }
   for (const path of interpreterMetadataPaths) {
     seatbeltPath(path);
     if (!isAbsolute(path)) throw new TypeError('sandbox interpreter metadata paths must be absolute');
@@ -475,6 +507,9 @@ export function macosProfile({
     // descendant denies so broad toolchain/cache grants cannot rename, remove,
     // or inspect a protected Git/config directory itself.
     ...MACOS_HOST_CONFIG_DENY.flatMap((path) => denyPath('read', path)),
+    // Last-match-wins: the one non-secret Xcode license record under the
+    // denied /Library/Preferences, only beside a granted developer dir.
+    ...(developerRoot !== undefined ? [`(allow file-read* (literal ${q(XCODE_LICENSE_RECORD)}))`] : []),
     ...protectedGitPaths.flatMap((path) => denyPath('read', path)),
     ...writablePaths.map((path) => sandboxGlobFilter('allow', root, path)),
     ...write.map((path) => `(allow file-write* (subpath ${q(path)}))`),
@@ -645,6 +680,7 @@ export async function runCommand(command, options = {}) {
     cachePaths: options.cachePaths || [],
     interpreterPaths: options.interpreterPaths || [],
     interpreterMetadataPaths: options.interpreterMetadataPaths || [],
+    ...(options.developerDir !== undefined ? { developerRoot: developerRootOf(options.developerDir) } : {}),
     allowNetwork: options.allowNetwork === true,
     allowLoopback: options.allowLoopback === true,
     allowGitPointerMetadata: options.allowGitPointerMetadata === true,
@@ -745,6 +781,9 @@ export async function runCommand(command, options = {}) {
     if (sandbox === 'macos') {
       environment.OPENSSL_CONF = '/dev/null';
       Object.assign(environment, sandboxToolEnv());
+      // A granted developer dir replaces the Command Line Tools default, so
+      // xcrun, swift and xcodebuild resolve the declared Xcode (and XCTest).
+      if (options.developerDir !== undefined) environment.DEVELOPER_DIR = options.developerDir;
     }
     const sandboxProfile =
       sandbox === 'macos'

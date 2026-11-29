@@ -5,6 +5,7 @@ import {
   ProviderError,
   checkedBaseUrl as checkedHttpBaseUrl,
   isRedirectError,
+  providerErrorDetails,
   retryDelay,
   streamFailureKind,
 } from './openai-chat.mjs';
@@ -13,8 +14,11 @@ import {
   MAX_TEXT_CHARS,
   anthropicContentMatchesAssistant,
   cloneAnthropicContent,
+  hasAnthropicThinking,
+  thinkingPrefixFingerprint,
   validAnthropicContent,
   validText,
+  validThinkingPrefix,
 } from '../anthropic-content.mjs';
 import { MAX_TOOL_ARGUMENT_CHARS, MAX_TOOL_CALLS, largerTruncation, validToolIdentifier } from '../transcript-limits.mjs';
 
@@ -81,6 +85,23 @@ function wireNativeAnthropicContent(value) {
   });
 }
 
+/**
+ * Anthropic binds a thinking signature to the conversation before it, so a
+ * block whose prefix Offload has since rewritten (old tool output elided in
+ * place) is rejected with HTTP 400. Keep a turn's thinking only while the
+ * elided set before it still matches the one recorded when it was produced;
+ * a legacy turn without that record keeps it only when nothing before it is
+ * elided. Dropping a stale block is what the API itself recommends.
+ */
+function replayableAnthropicContent(content, message, messages, index) {
+  if (!hasAnthropicThinking(content)) return content;
+  const current = thinkingPrefixFingerprint(messages, index);
+  const intact = validThinkingPrefix(message.thinking_prefix)
+    ? message.thinking_prefix === current
+    : !messages.slice(0, index).some((earlier) => earlier?.role === 'tool' && earlier.elided === true);
+  return intact ? content : content.filter((block) => block.type !== 'thinking' && block.type !== 'redacted_thinking');
+}
+
 function wireMessages(messages) {
   const system = [];
   const wire = [];
@@ -94,7 +115,7 @@ function wireMessages(messages) {
     wire.push({ role: 'user', content: toolResults });
     toolResults = [];
   };
-  for (const message of messages) {
+  for (const [index, message] of messages.entries()) {
     if (!message || typeof message !== 'object' || !['system', 'user', 'assistant', 'tool'].includes(message.role))
       throw new ProviderError('Invalid transcript message');
     if (message.role === 'tool') {
@@ -155,7 +176,7 @@ function wireMessages(messages) {
               })),
             ]
           : anthropicContentMatchesAssistant(message.anthropic_content, portable)
-            ? wireNativeAnthropicContent(message.anthropic_content)
+            ? replayableAnthropicContent(wireNativeAnthropicContent(message.anthropic_content), message, messages, index)
             : (() => {
                 throw new ProviderError('Anthropic assistant replay does not match tool transaction');
               })();
@@ -212,6 +233,7 @@ async function responseError(response, signal) {
     status: response.status,
     kind: exhausted ? 'credit_exhausted' : 'http',
     retryable: response.status === 429 || response.status >= 500,
+    ...providerErrorDetails(body, { exhausted, status: response.status }),
   });
 }
 

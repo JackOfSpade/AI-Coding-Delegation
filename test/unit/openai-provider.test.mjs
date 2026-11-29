@@ -180,6 +180,33 @@ test('OpenAI credit exhaustion detection table', async () => {
   }
 });
 
+test('chat path records provider error type and code on a 400 and none on a 503', async () => {
+  const body = { error: { type: 'invalid_request_error', code: 'invalid_value', message: 'SECRET BODY: too many tool calls' } };
+  await assert.rejects(
+    () => drain(openai(async () => failure(body, 400)(), { retries: 0 })),
+    (error) => {
+      assert.equal(error.kind, 'http');
+      assert.equal(error.errorType, 'invalid_request_error');
+      assert.equal(error.errorCode, 'invalid_value');
+      assert.equal(error.hint, 'tool_pairing');
+      const recorded = providerFailure(error);
+      assert.equal(recorded.errorType, 'invalid_request_error');
+      assert.equal(recorded.errorCode, 'invalid_value');
+      assert.doesNotMatch(JSON.stringify(recorded), /SECRET|too many/);
+      return true;
+    },
+  );
+  await assert.rejects(
+    () => drain(openai(async () => failure(body, 503)(), { retries: 0 })),
+    (error) => {
+      assert.equal(error.kind, 'http');
+      const recorded = providerFailure(error);
+      for (const field of ['errorType', 'errorCode', 'hint']) assert.equal(field in recorded, false, field);
+      return true;
+    },
+  );
+});
+
 test('ordinary OpenAI 429 stays retryable and retried', async () => {
   let calls = 0;
   const provider = openai(

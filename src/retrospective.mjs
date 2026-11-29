@@ -1,5 +1,5 @@
 import { basename } from 'node:path';
-import { DEFAULT_ATTEMPT_TIMEOUT_MS } from './provider/openai-chat.mjs';
+import { DEFAULT_ATTEMPT_TIMEOUT_MS, safeProviderErrorSlug, safeProviderFailureHint } from './provider/openai-chat.mjs';
 import { redactText, redactTokenShapes, redactedSummary, relativizePaths } from './redact.mjs';
 import { safeFailureKind, safeToolFailure } from './failure.mjs';
 import { STALL, assessStall, formatDuration, sanitizeTiming, timingTotals } from './timing.mjs';
@@ -147,6 +147,18 @@ const FAMILIES = Object.freeze({
     request:
       'Jobs with no start-runtime snapshot may have started against a stale server. Make the stale-server preflight harder to skip (for example, refuse or loudly warn at offload_start).',
   },
+  'unrecognised-credit-signal': {
+    attributable: true,
+    request:
+      'A provider refused a request with credit or billing wording that was not classified as credit exhaustion, so the route did not fall back. Check the recorded provider errorType/errorCode and extend the credit-exhaustion recognition if this was a real exhaustion refusal.',
+  },
+  'provider-rejected-transcript': {
+    attributable: true,
+    request:
+      'A provider rejected a replayed transcript with HTTP 400 (hint <hint>). Reproduce it from the stored messages.jsonl with the adapter wire builder and fix the transcript serialization.',
+  },
+  // A key-level usage/spend limit is the account's state, not something a prompt can fix.
+  'provider-usage-limit': { attributable: false },
   // Runtime files may change because a worker just edited the checkout. This
   // is useful restart context, not evidence that the job bypassed preflight.
   'runtime-changed-after-start': { attributable: false },
@@ -233,7 +245,13 @@ export function jobFacts(job, context = {}) {
       ...(word(record.budgetSizing?.turnsSource, 16) ? { turnsSource: record.budgetSizing.turnsSource } : {}),
     };
   const provider = object(record.providerFailure);
-  if (word(provider?.kind, 24)) facts.providerFailure = provider.kind;
+  if (word(provider?.kind, 24)) {
+    facts.providerFailure = provider.kind;
+    const providerErrorType = safeProviderErrorSlug(provider.errorType);
+    if (providerErrorType) facts.providerErrorType = providerErrorType;
+    const providerHint = safeProviderFailureHint(provider.hint);
+    if (providerHint) facts.providerHint = providerHint;
+  }
   const totals = timingTotals(record.timing);
   if (totals.rounds) {
     const time = {};
@@ -541,8 +559,28 @@ function jobSignals(record, facts, push, environment) {
   if (status === 'FAILED' && !facts.providerFailure && !facts.apply && !facts.files && facts.costUsd >= WASTE_USD)
     push('wasted-spend-on-failed-job', id, `${where}${kind ? ` (${kind})` : ''}: ${spent}, no in-scope changes kept${lastCall}`);
   if (status === 'CANCELLED') push('cancelled-by-user', id, `${where} after ${spent}`);
-  if (facts.providerFailure)
-    push(`provider-failure:${facts.providerFailure}`, id, `${where} on a provider ${facts.providerFailure} failure; ${spent}`);
+  if (facts.providerFailure) {
+    const typed = facts.providerErrorType ? ` (${facts.providerErrorType})` : '';
+    push(`provider-failure:${facts.providerFailure}`, id, `${where} on a provider ${facts.providerFailure}${typed} failure; ${spent}`);
+  }
+  if (facts.providerHint === 'credit_wording')
+    push(
+      'unrecognised-credit-signal',
+      id,
+      `${where}: the provider refused with credit/billing wording that was not classified as exhaustion, so the route did not fall back`,
+    );
+  if (facts.providerHint === 'usage_limit')
+    push(
+      'provider-usage-limit',
+      id,
+      `${where}: the provider refused with an API usage/spend limit for this key (hint usage_limit); not credit exhaustion, so the route did not fall back`,
+    );
+  if (['thinking_block', 'tool_pairing', 'cache_control'].includes(facts.providerHint))
+    push(
+      'provider-rejected-transcript',
+      id,
+      `${where}: the provider rejected a replayed transcript with HTTP 400 (hint ${facts.providerHint})`,
+    );
 }
 
 function signalsFromPairs(pairs, { health: rawHealth }) {

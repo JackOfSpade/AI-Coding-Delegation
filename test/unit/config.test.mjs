@@ -209,6 +209,38 @@ test('repo config is intentionally narrow', () => {
   assert.throws(() => validateRepoConfig({ extraWritable: ['build/**'] }), /Unknown repository config key: extraWritable/);
   assert.throws(() => validateRepoConfig({ disabled: 'yes' }), ConfigError);
 });
+test('repo config accepts a valid testOutput and rejects every malformed template with E_REPO_CONFIG', () => {
+  const valid = { failureLine: 'FAIL {file} :: {name}:', summaryLine: '[TEST RUNNER] {passed} passed, {failed} failed' };
+  assert.equal(validateRepoConfig({ testOutput: valid }).testOutput, valid);
+  assert.doesNotThrow(() =>
+    validateRepoConfig({ testOutput: { failureLine: 'FAIL {name}', summaryLine: 'ran {failed} bad {passed} ok' } }),
+  );
+  const rejected = (testOutput, label) =>
+    assert.throws(
+      () => validateRepoConfig({ testOutput }),
+      (error) => error instanceof ConfigError && error.code === 'E_REPO_CONFIG',
+      label,
+    );
+  const summaryLine = valid.summaryLine;
+  const failureLine = valid.failureLine;
+  rejected({ failureLine: 'FAIL {file}', summaryLine }, 'failureLine without {name}');
+  rejected({ failureLine: 'FAIL {name} {name}', summaryLine }, '{name} twice');
+  rejected({ failureLine: 'FAIL {file} {file} {name}', summaryLine }, '{file} twice');
+  rejected({ failureLine: 'FAIL {name} at {line}', summaryLine }, 'unknown placeholder');
+  rejected({ failureLine: '{name} failed', summaryLine }, 'leading placeholder');
+  rejected({ failureLine: 'FAIL {file}{name}', summaryLine }, 'adjacent placeholders');
+  rejected({ failureLine: 'FAIL {name}\nmore', summaryLine }, 'newline');
+  rejected({ failureLine: `FAIL {name}${'x'.repeat(201 - 'FAIL {name}'.length)}`, summaryLine }, '201 characters');
+  rejected({ failureLine, summaryLine, extra: 'x' }, 'extra key');
+  rejected('FAIL {name}', 'string testOutput');
+  rejected(null, 'null testOutput');
+  rejected([], 'array testOutput');
+  rejected({ failureLine, summaryLine: '[TEST RUNNER] {passed} passed' }, 'summaryLine without {failed}');
+  // The 200 character boundary itself is accepted.
+  assert.doesNotThrow(() =>
+    validateRepoConfig({ testOutput: { failureLine: `FAIL {name}${'x'.repeat(200 - 'FAIL {name}'.length)}`, summaryLine } }),
+  );
+});
 test(
   'repository config cannot be a symlink to host policy',
   { skip: process.platform === 'win32' && 'Windows symlink creation requires Developer Mode or elevation' },

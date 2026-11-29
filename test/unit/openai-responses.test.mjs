@@ -500,11 +500,54 @@ test('ordinary 400 is a non-retryable http error without body text', async () =>
       assert.equal(error.status, 400);
       assert.equal(error.retryable, false);
       assert.doesNotMatch(error.message, /SECRET|reasoning/);
-      assert.deepEqual(providerFailure(error), { kind: 'http', retryable: false, attempts: 1, status: 400 });
+      assert.deepEqual(providerFailure(error), {
+        kind: 'http',
+        retryable: false,
+        attempts: 1,
+        status: 400,
+        errorType: 'invalid_request_error',
+      });
       return true;
     },
   );
   assert.equal(calls, 1);
+});
+
+test('a 400 records the provider error type and code, never the message', async () => {
+  await assert.rejects(
+    () =>
+      drain(
+        provider(async () =>
+          json({ error: { type: 'invalid_request_error', code: 'invalid_value', message: 'SECRET BODY: too many tool calls' } }, 400),
+        ),
+      ),
+    (error) => {
+      assert.equal(error.kind, 'http');
+      assert.equal(error.errorType, 'invalid_request_error');
+      assert.equal(error.errorCode, 'invalid_value');
+      assert.equal(error.hint, 'tool_pairing');
+      const recorded = providerFailure(error);
+      assert.equal(recorded.errorType, 'invalid_request_error');
+      assert.equal(recorded.errorCode, 'invalid_value');
+      assert.doesNotMatch(JSON.stringify(recorded), /SECRET|too many/);
+      return true;
+    },
+  );
+});
+
+test('a 503 records no provider error details', async () => {
+  await assert.rejects(
+    () =>
+      drain(
+        provider(async () => json({ error: { type: 'server_error', code: 'overloaded', message: 'tool calls' } }, 503)),
+        { retryLimit: 0 },
+      ),
+    (error) => {
+      assert.equal(error.kind, 'http');
+      assert.deepEqual(providerFailure(error), { kind: 'http', retryable: true, attempts: 1, status: 503 });
+      return true;
+    },
+  );
 });
 
 test('5xx and transport failures retry; redirects do not', async () => {

@@ -7,6 +7,7 @@ import {
 } from '../../src/provider/anthropic-messages.mjs';
 import { ProviderError, providerFailure } from '../../src/provider/openai-chat.mjs';
 import { CreditFallbackProvider } from '../../src/provider/fallback.mjs';
+import { thinkingPrefixFingerprint } from '../../src/anthropic-content.mjs';
 import { resolveLatestDeepSeekFlash } from '../../src/provider/model-discovery.mjs';
 
 const sseResponse = (events) =>
@@ -716,6 +717,79 @@ for (const [label, status, error, exhausted] of [
     );
   });
 
+async function anthropicFailure(status, error) {
+  const provider = new AnthropicMessagesProvider({
+    baseUrl: 'https://api.anthropic.com',
+    apiKey: 'test-key',
+    model: 'claude-sonnet-5-5',
+    retries: 0,
+    fetchImpl: async () => new Response(JSON.stringify({ type: 'error', error }), { status }),
+  });
+  try {
+    for await (const _ of provider.chat({ messages: [], tools: [] })) {
+    }
+  } catch (failure) {
+    return failure;
+  }
+  throw new Error('expected the provider to fail');
+}
+
+for (const [label, message, hint] of [
+  ['tool pairing', 'messages.3: tool_use ids must be unique', 'tool_pairing'],
+  ['thinking block', 'messages.5.content.0: Invalid `signature` in `thinking` block', 'thinking_block'],
+  ['cache control', 'messages.2.content.0: cache_control cannot be set on empty text', 'cache_control'],
+  ['request size', 'messages: too many content blocks', 'request_size'],
+  ['context length', 'prompt is too long: 210000 tokens > 200000 maximum', 'context_length'],
+  ['usage limit', 'You have reached your specified API usage limits. You will regain access on 2026-06-01 at 00:00 UTC.', 'usage_limit'],
+  ['credit wording without the exhaustion sentence', 'Your credit balance is low; add credits', 'credit_wording'],
+])
+  test(`provider error details: 400 ${label} records hint ${hint}`, async () => {
+    const failure = await anthropicFailure(400, { type: 'invalid_request_error', message });
+    assert.equal(failure.kind, 'http');
+    assert.equal(failure.errorType, 'invalid_request_error');
+    assert.equal(failure.hint, hint);
+    const recorded = providerFailure(failure);
+    assert.equal(recorded.errorType, 'invalid_request_error');
+    assert.equal(recorded.hint, hint);
+    const json = JSON.stringify(recorded);
+    assert.doesNotMatch(json, /messages\.|ids must|balance|regain|210000|add credits|empty text|signature|content blocks/);
+  });
+
+test('provider error details: the exact exhaustion sentence is credit_exhausted without a hint', async () => {
+  const failure = await anthropicFailure(400, {
+    type: 'invalid_request_error',
+    message: 'Your credit balance is too low to access the Anthropic API. Please go to Plans & Billing.',
+  });
+  assert.equal(failure.kind, 'credit_exhausted');
+  assert.equal(failure.errorType, 'invalid_request_error');
+  assert.equal(failure.hint, undefined);
+  assert.equal('hint' in providerFailure(failure), false);
+});
+
+test('provider error details: an error type with a space or 100 characters is dropped', async () => {
+  for (const type of ['invalid request', 'a'.repeat(100)]) {
+    const failure = await anthropicFailure(400, { type, message: 'messages.3: tool_use ids must be unique' });
+    assert.equal(failure.errorType, undefined);
+    assert.equal('errorType' in providerFailure(failure), false);
+    assert.equal(failure.hint, 'tool_pairing');
+  }
+});
+
+for (const status of [429, 500, 503])
+  test(`provider error details: HTTP ${status} records no type, code or hint`, async () => {
+    const failure = await anthropicFailure(status, {
+      type: 'overloaded_error',
+      code: 'busy',
+      message: 'messages.3: tool_use ids must be unique',
+    });
+    assert.equal(failure.kind, 'http');
+    const recorded = providerFailure(failure);
+    for (const field of ['errorType', 'errorCode', 'hint']) {
+      assert.equal(field in recorded, false, field);
+      assert.equal(failure[field], undefined, field);
+    }
+  });
+
 test('fallback refuses partial streams, transport and ordinary HTTP errors', async () => {
   for (const kind of ['http', 'transport', 'partial']) {
     let transitions = 0,
@@ -1191,4 +1265,81 @@ test('DeepSeek keeps thinking when every replayed tool-call turn has reasoning, 
   const explicit = await send(transcript(undefined), { thinking: { type: 'disabled' }, reasoning_effort: 'none' });
   assert.deepEqual(explicit.thinking, { type: 'disabled' });
   assert.equal(explicit.reasoning_effort, 'none');
+});
+
+// Anthropic binds a thinking signature to the conversation before it; Offload
+// elides old tool output in place, so a block whose prefix changed must be dropped.
+const thoughtTurn = (id, extra = {}) => ({
+  role: 'assistant',
+  content: '',
+  tool_calls: [{ id, type: 'function', function: { name: 'read_file', arguments: '{"path":"a.js"}' } }],
+  anthropic_content: [
+    { type: 'thinking', thinking: `Think about ${id}.`, signature: `sig-${id}` },
+    { type: 'tool_use', id, name: 'read_file', input: '{"path":"a.js"}' },
+  ],
+  ...extra,
+});
+const readResult = (id, extra = {}) => ({ role: 'tool', tool_call_id: id, name: 'read_file', content: `contents of ${id}`, ...extra });
+async function wireOf(messages) {
+  let request;
+  const provider = new AnthropicMessagesProvider({
+    baseUrl: 'https://api.anthropic.com',
+    apiKey: 'test-key',
+    model: 'claude-sonnet-5-5',
+    retries: 0,
+    fetchImpl: async (_url, init) => {
+      request = JSON.parse(init.body);
+      return sseResponse([
+        { type: 'message_start', message: { model: 'claude-sonnet-5-5', usage: { input_tokens: 1 } } },
+        { type: 'content_block_start', index: 0, content_block: { type: 'text', text: 'ok' } },
+        { type: 'message_delta', delta: { stop_reason: 'end_turn' }, usage: { output_tokens: 1 } },
+        { type: 'message_stop' },
+      ]);
+    },
+  });
+  for await (const _ of provider.chat({
+    messages,
+    tools: [{ type: 'function', function: { name: 'read_file', description: 'read a file', parameters: { type: 'object' } } }],
+  })) {
+  }
+  return request.messages
+    .filter((message) => message.role === 'assistant')
+    .map((message) => message.content.map((block) => (block.type === 'thinking' ? `thinking:${block.signature}` : block.type)));
+}
+
+test('a thinking block whose prefix was later elided is dropped; untouched and matching ones are replayed', async () => {
+  const user = { role: 'user', content: 'Inspect.' };
+  // Legacy turns (no fingerprint): kept while nothing before them is elided.
+  assert.deepEqual(await wireOf([user, thoughtTurn('t1'), readResult('t1'), thoughtTurn('t2'), readResult('t2')]), [
+    ['thinking:sig-t1', 'tool_use'],
+    ['thinking:sig-t2', 'tool_use'],
+  ]);
+  // The first result was elided after t2 was produced: t1's prefix is intact, t2's is not.
+  const elided = readResult('t1', { content: '[tool output elided: 16 chars; request a narrower read if needed]', elided: true });
+  assert.deepEqual(await wireOf([user, thoughtTurn('t1'), elided, thoughtTurn('t2'), readResult('t2')]), [
+    ['thinking:sig-t1', 'tool_use'],
+    ['tool_use'],
+  ]);
+  // A turn produced after that elision records it, and stays replayable.
+  const before = [user, thoughtTurn('t1'), elided];
+  const stamped = thoughtTurn('t2', { thinking_prefix: thinkingPrefixFingerprint(before) });
+  assert.deepEqual(await wireOf([...before, stamped, readResult('t2')]), [
+    ['thinking:sig-t1', 'tool_use'],
+    ['thinking:sig-t2', 'tool_use'],
+  ]);
+  // A turn stamped before the elision no longer matches and is dropped.
+  const early = thoughtTurn('t2', { thinking_prefix: thinkingPrefixFingerprint([user, thoughtTurn('t1'), readResult('t1')]) });
+  assert.deepEqual(await wireOf([...before, early, readResult('t2')]), [['thinking:sig-t1', 'tool_use'], ['tool_use']]);
+});
+
+test('thinkingPrefixFingerprint depends only on which earlier tool results are elided', () => {
+  const a = [{ role: 'user', content: 'x' }, readResult('r1'), readResult('r2')];
+  const b = [{ role: 'user', content: 'y' }, readResult('r1', { content: 'other' }), readResult('r2')];
+  assert.equal(thinkingPrefixFingerprint(a), thinkingPrefixFingerprint(b));
+  const elidedFirst = [a[0], { ...a[1], elided: true }, a[2]];
+  const elidedSecond = [a[0], a[1], { ...a[2], elided: true }];
+  assert.notEqual(thinkingPrefixFingerprint(elidedFirst), thinkingPrefixFingerprint(a));
+  assert.notEqual(thinkingPrefixFingerprint(elidedFirst), thinkingPrefixFingerprint(elidedSecond));
+  assert.equal(thinkingPrefixFingerprint(elidedSecond, 2), thinkingPrefixFingerprint(a), 'only results before the turn count');
+  assert.match(thinkingPrefixFingerprint(a), /^[0-9a-f]{16}$/);
 });

@@ -1,3 +1,4 @@
+import { thinkingPrefixFingerprint } from '../../src/anthropic-content.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
@@ -113,6 +114,9 @@ test('loop retains a validated Anthropic thinking replay record with its tool tr
     { type: 'tool_use', id: 'read', name: 'read_file', input: '{"path":"README.md"}' },
   ]);
   assert.deepEqual(context.snapshot()[1].anthropic_content, replayedAssistant.anthropic_content);
+  // The turn records the elided-prefix fingerprint of the request that produced it.
+  assert.equal(replayedAssistant.thinking_prefix, thinkingPrefixFingerprint(requests[0]));
+  assert.match(replayedAssistant.thinking_prefix, /^[0-9a-f]{16}$/);
 });
 test('finish sharing a turn with other calls answers every call without running any, and a clean finish next turn succeeds', async () => {
   const invoked = [];

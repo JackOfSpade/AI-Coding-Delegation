@@ -1355,6 +1355,11 @@ test('a no-id server listing does not bind its incidental cwd as a repository', 
     reportOutputSteer: true,
     reportCappedDraftSalvage: true,
     briefRedactionWarning: true,
+    providerErrorDetails: true,
+    applyThenVerifyTolerateFormat: true,
+    verifierDeveloperDir: true,
+    thinkingPrefixReplay: true,
+    unbornHeadRefusal: true,
   });
   assert.match(result.health.server.buildHash, /^sha256:[0-9a-f]{64}$/);
   assert.match(result.health.server.skillHash, /^sha256:[0-9a-f]{64}$/);
@@ -1735,6 +1740,138 @@ test('Core forwards applyThenVerify, its timeout and the request signal to the m
     await core.shutdown();
     await rm(path, { recursive: true, force: true });
   }
+});
+
+test('Core validates verifierDeveloperDir before any job and hands the verifier that developer dir', async () => {
+  const path = await repo('offload-core-developer-dir-');
+  const outside = await realpath(await mkdtemp(`${tmpdir()}/offload-core-xcode-`));
+  const developer = join(outside, 'Xcode-test.app', 'Contents', 'Developer');
+  await mkdir(join(developer, 'usr', 'bin'), { recursive: true });
+  const isolation = {
+    create: createIsolatedWorktree,
+    open: openIsolatedWorktree,
+    cleanup: cleanupIsolatedWorktree,
+    integrateRecorded: integrateRecordedTree,
+  };
+  const seen = [];
+  const core = createCore({
+    config: { loaded, resolveKey: () => 'credential', isolation },
+    isolation,
+    worker: {
+      run: async (job) => {
+        await mkdir(join(job.workspacePath, 'src'), { recursive: true });
+        await writeFile(join(job.workspacePath, 'src', 'a.swift'), 'let a = 1\n');
+        return { status: 'DONE' };
+      },
+    },
+    runner: {
+      sandboxAvailable: () => true,
+      verify: async (command, options) => {
+        seen.push(options.developerDir);
+        return { command, verdict: 'PASS', result: { code: 0, stdout: 'ok\n', sandbox: 'macos' } };
+      },
+    },
+  });
+  try {
+    await assert.rejects(
+      () => core.start({ repoPath: path, task: 'x', ownedPaths: ['src/**'], testCommand: 'swift test', verifierDeveloperDir: outside }),
+      /verifierDeveloperDir: must be an Xcode developer directory/,
+    );
+    const started = await core.start({
+      repoPath: path,
+      task: 'swift',
+      ownedPaths: ['src/**'],
+      testCommand: 'swift test --disable-sandbox --build-system native',
+      verifierDeveloperDir: developer,
+    });
+    assert.equal(started.verifierDeveloperDir.developerDir, developer);
+    assert.equal(started.verifierDeveloperDir.appliesTo, 'verifier');
+    const done = await core.wait(started.jobId, { repoPath: path, timeoutSec: TERMINAL_WAIT_SEC });
+    assert.equal(done.status, 'DONE_VERIFIED');
+    assert.deepEqual(seen, [developer]);
+  } finally {
+    await core.shutdown();
+    await rm(path, { recursive: true, force: true });
+    await rm(outside, { recursive: true, force: true });
+  }
+});
+test('Core reads the repository testOutput templates for applyThenVerifyTolerate on a custom runner', async () => {
+  const testOutput = {
+    failureLine: 'FAIL {file} :: {name}:',
+    summaryLine: '[TEST RUNNER] {passed} passed, {failed} failed',
+  };
+  const tolerated = 'scripts/tests/research-gate.js :: research gate [6]';
+  const stdout =
+    '[TEST RUNNER] Deterministic smoke tests (1 groups)\n' +
+    'FAIL scripts/tests/research-gate.js :: research gate [6]: AssertionError: expected\n' +
+    'FAIL scripts/tests/research-gate.js (5/6 tests)\n' +
+    '[TEST RUNNER] 5 passed, 1 failed\n';
+  const run = async (prefix, loadedConfig) => {
+    const path = await repo(prefix);
+    const isolation = {
+      create: createIsolatedWorktree,
+      open: openIsolatedWorktree,
+      cleanup: cleanupIsolatedWorktree,
+      integrateRecorded: integrateRecordedTree,
+    };
+    const core = createCore({
+      config: { loaded: loadedConfig, resolveKey: () => 'credential', isolation },
+      isolation,
+      worker: {
+        run: async (job) => {
+          await mkdir(join(job.workspacePath, 'src'), { recursive: true });
+          await writeFile(join(job.workspacePath, 'src', 'a.js'), 'export const a = 1;\n');
+          return { status: 'DONE' };
+        },
+      },
+      runner: {
+        sandboxAvailable: () => true,
+        verify: async (command) => {
+          if (command === 'npm test')
+            return { command, verdict: 'FAIL', result: { code: 1, stderr: 'AssertionError: no', sandbox: 'macos' } };
+          return { command, verdict: 'FAIL', result: { code: 1, stdout, sandbox: 'macos' } };
+        },
+      },
+    });
+    try {
+      const started = await core.start({
+        repoPath: path,
+        task: 'apply',
+        ownedPaths: ['src/**'],
+        testCommand: 'npm test',
+        maxRepairRounds: 0,
+      });
+      const done = await core.wait(started.jobId, { repoPath: path, timeoutSec: TERMINAL_WAIT_SEC });
+      assert.equal(done.status, 'VERIFY_FAILED');
+      const result = await core.apply(started.jobId, {
+        repoPath: path,
+        apply: true,
+        applyThenVerify: 'node check.js',
+        applyThenVerifyTolerate: [tolerated],
+      });
+      return { result, applied: existsSync(join(path, 'src', 'a.js')) };
+    } finally {
+      await core.shutdown();
+      await rm(path, { recursive: true, force: true });
+    }
+  };
+  const withTemplates = await run('offload-core-apply-testoutput-', {
+    ...loaded,
+    repoConfig: { ...loaded.repoConfig, testOutput },
+  });
+  assert.equal(withTemplates.result.applied, true);
+  assert.equal(withTemplates.result.applyThenVerify.outcome, 'PASSED');
+  assert.equal(withTemplates.result.applyThenVerify.exitCode, 1);
+  assert.equal(withTemplates.result.applyThenVerify.toleranceFormat, 'repo-testOutput');
+  assert.ok(withTemplates.result.applyThenVerify.tolerated.includes(tolerated));
+  assert.equal(withTemplates.applied, true);
+  // Without the repository templates the builtin parser does not recognise this output, so the same run is reverted.
+  const builtin = await run('offload-core-apply-no-testoutput-', loaded);
+  assert.equal(builtin.result.applied, false);
+  assert.equal(builtin.result.reverted, true);
+  assert.notEqual(builtin.result.applyThenVerify.outcome, 'PASSED');
+  assert.equal(builtin.result.applyThenVerify.toleranceFormat, undefined);
+  assert.equal(builtin.applied, false);
 });
 
 test('invalid pricing is rejected before creating a job or acquiring a lease', async () => {

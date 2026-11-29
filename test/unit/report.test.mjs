@@ -1665,6 +1665,37 @@ test('a catch-all provider failure line names its redacted reason and retryabili
   assert.equal(line({ kind: 'request', reason: 'Has Spaces' }), 'provider failure: request');
 });
 
+test('provider failure line shows the error type and code and a text for every hint', () => {
+  const line = (providerFailure) =>
+    compactReport(loopFailed({ failureKind: undefined, error: 'Provider response was invalid', providerFailure }))
+      .split('\n')
+      .find((text) => text.startsWith('provider failure:'));
+  assert.equal(
+    line({ kind: 'http', status: 400, attempts: 1, retryable: false, errorType: 'invalid_request_error', errorCode: 'invalid_value' }),
+    'provider failure: http HTTP 400 (type invalid_request_error, code invalid_value) after 1 attempt · not retryable',
+  );
+  const texts = {
+    usage_limit: 'provider API usage/spend limit reached for this key (not a credit-exhaustion signal; no fallback)',
+    credit_wording: 'provider message mentions credit/billing but was not a recognised credit-exhaustion signal (no fallback)',
+    context_length: 'context length exceeded',
+    thinking_block: 'provider rejected a replayed thinking block',
+    tool_pairing: 'provider rejected the tool_use/tool_result pairing in the transcript',
+    cache_control: 'provider rejected the cache_control layout',
+    request_size: 'request exceeded a provider size or count limit',
+  };
+  for (const [hint, text] of Object.entries(texts))
+    assert.equal(
+      line({ kind: 'http', status: 400, retryable: false, hint }),
+      `provider failure: http HTTP 400 · not retryable · hint: ${text}`,
+    );
+  assert.equal(line({ kind: 'http', status: 400, retryable: false, hint: 'made_up' }), 'provider failure: http HTTP 400 · not retryable');
+  assert.equal(line({ kind: 'http', status: 400, retryable: false, hint: 'toString' }), 'provider failure: http HTTP 400 · not retryable');
+  assert.equal(
+    line({ kind: 'http', status: 400, retryable: false, errorType: 'has space', errorCode: 'x'.repeat(100) }),
+    'provider failure: http HTTP 400 · not retryable',
+  );
+});
+
 test('late apply primary pass preserves the earlier native crash without repeating stale apply advice', () => {
   const job = {
     id: 'oj-native',

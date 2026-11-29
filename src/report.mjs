@@ -842,8 +842,26 @@ function providerFailureLine(value) {
     /^[a-z][a-z0-9_]{0,63}$/.test(value.reason)
       ? ` (${value.reason})`
       : '';
+  const slug = (item) => (typeof item === 'string' && /^[A-Za-z][A-Za-z0-9_.:-]{0,63}$/.test(item) ? item : undefined);
+  const errorType = value.kind === 'http' ? slug(value.errorType) : undefined;
+  const errorCode = value.kind === 'http' ? slug(value.errorCode) : undefined;
+  const detail =
+    errorType || errorCode
+      ? ` (${[errorType ? `type ${errorType}` : '', errorCode ? `code ${errorCode}` : ''].filter(Boolean).join(', ')})`
+      : '';
   const retry = typeof value.retryable === 'boolean' ? ` · ${value.retryable ? 'transient' : 'not retryable'}` : '';
-  return `provider failure: ${scalar(value.kind)}${reason}${status}${attempt}${timeout}${retry}`;
+  const hints = {
+    usage_limit: 'provider API usage/spend limit reached for this key (not a credit-exhaustion signal; no fallback)',
+    thinking_block: 'provider rejected a replayed thinking block',
+    tool_pairing: 'provider rejected the tool_use/tool_result pairing in the transcript',
+    cache_control: 'provider rejected the cache_control layout',
+    request_size: 'request exceeded a provider size or count limit',
+    credit_wording: 'provider message mentions credit/billing but was not a recognised credit-exhaustion signal (no fallback)',
+    context_length: 'context length exceeded',
+  };
+  const hint =
+    value.kind === 'http' && typeof value.hint === 'string' && Object.hasOwn(hints, value.hint) ? ` · hint: ${hints[value.hint]}` : '';
+  return `provider failure: ${scalar(value.kind)}${reason}${status}${detail}${attempt}${timeout}${retry}${hint}`;
 }
 function parseTimestamp(value) {
   return typeof value === 'string' || value instanceof Date ? Date.parse(value) : NaN;

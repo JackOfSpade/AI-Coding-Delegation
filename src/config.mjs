@@ -359,10 +359,53 @@ export function validateConfig(config) {
   return config;
 }
 
+const TEST_OUTPUT_PLACEHOLDERS = ['{name}', '{file}', '{passed}', '{failed}'];
+
+/**
+ * Check one `testOutput` template: literal text with placeholders. `required`
+ * placeholders appear exactly once, `optional` ones at most once, any other
+ * `{` is refused; the template starts with a literal and no two placeholders
+ * touch, so every capture has a delimiter and the matcher stays linear.
+ */
+function validateTestOutputTemplate(value, label, { required, optional = [] }) {
+  const fail = (message) => {
+    throw new ConfigError(`Repository config.testOutput.${label} ${message}`, 'E_REPO_CONFIG');
+  };
+  if (typeof value !== 'string' || value.length < 1 || value.length > 200 || /[\0\r\n]/.test(value))
+    fail('must be a string of 1-200 characters without NUL or line breaks');
+  const counts = new Map();
+  let literal = false;
+  for (let i = 0; i < value.length;) {
+    if (value[i] === '{') {
+      const known = TEST_OUTPUT_PLACEHOLDERS.find((placeholder) => value.startsWith(placeholder, i));
+      if (!known || (!required.includes(known) && !optional.includes(known))) fail(`has an unsupported placeholder at position ${i}`);
+      if (!literal) fail(i === 0 ? 'must start with literal text, not a placeholder' : 'must not have two placeholders next to each other');
+      counts.set(known, (counts.get(known) ?? 0) + 1);
+      literal = false;
+      i += known.length;
+    } else {
+      literal = true;
+      i += 1;
+    }
+  }
+  for (const placeholder of required) if (counts.get(placeholder) !== 1) fail(`must contain ${placeholder} exactly once`);
+  for (const placeholder of optional) if ((counts.get(placeholder) ?? 0) > 1) fail(`must contain ${placeholder} at most once`);
+}
+
+function validateTestOutput(value) {
+  if (!plainObject(value)) throw new ConfigError('Repository config.testOutput must be an object', 'E_REPO_CONFIG');
+  assertSafeKeys(value);
+  for (const key of Object.keys(value))
+    if (key !== 'failureLine' && key !== 'summaryLine')
+      throw new ConfigError(`Unknown repository config.testOutput key: ${key}`, 'E_REPO_CONFIG');
+  validateTestOutputTemplate(value.failureLine, 'failureLine', { required: ['{name}'], optional: ['{file}'] });
+  validateTestOutputTemplate(value.summaryLine, 'summaryLine', { required: ['{passed}', '{failed}'] });
+}
+
 export function validateRepoConfig(config) {
   if (!plainObject(config)) throw new ConfigError('Repository config must be a JSON object', 'E_REPO_CONFIG');
   assertSafeKeys(config);
-  const allowed = new Set(['testCommand', 'denyRead', 'disabled']);
+  const allowed = new Set(['testCommand', 'denyRead', 'disabled', 'testOutput']);
   for (const key of Object.keys(config))
     if (!allowed.has(key)) throw new ConfigError(`Unknown repository config key: ${key}`, 'E_REPO_CONFIG');
   if (config.disabled !== undefined && typeof config.disabled !== 'boolean')
@@ -374,6 +417,7 @@ export function validateRepoConfig(config) {
     (!Array.isArray(config.denyRead) || config.denyRead.length > 128 || config.denyRead.some((x) => !boundedText(x, MAX_PATH_TEXT)))
   )
     throw new ConfigError('Repository config.denyRead must be a bounded array of strings', 'E_REPO_CONFIG');
+  if (config.testOutput !== undefined) validateTestOutput(config.testOutput);
   return config;
 }
 

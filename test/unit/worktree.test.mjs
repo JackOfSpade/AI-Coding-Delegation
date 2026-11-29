@@ -13,6 +13,7 @@ import {
   statSync,
   symlinkSync,
   utimesSync,
+  writeFileSync,
 } from 'node:fs';
 import { execFileSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
@@ -1058,6 +1059,19 @@ test('workingTreeStatus reports a clean checkout with exact zero counts', () => 
     assert.deepEqual(workingTreeStatus(repo), { clean: true, changed: 0, staged: 0, modified: 0, untracked: 0, conflicted: 0, sample: [] });
   } finally {
     cleanup(repo);
+  }
+});
+
+test('workingTreeStatus flags a repository with no commits as an unborn HEAD', () => {
+  const repo = mkdtempSync(join(tmpdir(), 'offload-unborn-status-'));
+  try {
+    execFileSync('git', ['init', '-q', '-b', 'main'], { cwd: repo });
+    writeFileSync(join(repo, 'Package.swift'), '// swift-tools-version:5.9\n');
+    const status = workingTreeStatus(repo);
+    assert.equal(status.unbornHead, true);
+    assert.equal(status.untracked, 1);
+  } finally {
+    rmSync(repo, { recursive: true, force: true });
   }
 });
 

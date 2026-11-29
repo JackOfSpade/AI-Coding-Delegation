@@ -14,8 +14,15 @@ import {
   isSupportedProviderType,
   modelPolicyViolation,
 } from './model-policy.mjs';
-import { isMalformedToolJsonFailure, safeProviderFailureReason } from './provider/openai-chat.mjs';
+import {
+  isMalformedToolJsonFailure,
+  safeProviderErrorSlug,
+  safeProviderFailureHint,
+  safeProviderFailureReason,
+} from './provider/openai-chat.mjs';
 import { diffTreeFiles, diffTrees, git as snapshotGit } from './git-snapshot.mjs';
+import { developerDirOption, publicVerifierDeveloperDir } from './verify-developer-dir.mjs';
+import { developerRootOf } from './sandbox.mjs';
 import { changedLinesFromDiff, changedTestNames, failingTestChanged } from './changed-tests.mjs';
 import { copyReportInputs, prepareReportInputsForCleanup, reportInputRoots, validateReportInputFiles } from './report-inputs.mjs';
 import { redactText, redactTokenShapes, redactedSummary, stripTerminalControls } from './redact.mjs';
@@ -127,6 +134,12 @@ const final = (status) => terminalStatuses.has(status);
 // helper so every branch/head/index query receives the same scrubbed
 // environment, inert hooks, disabled filters, and fsmonitor hardening.
 const git = (repo, args) => snapshotGit(repo, args).trim();
+export const UNBORN_HEAD_MESSAGE =
+  'repository has no commits yet (unborn HEAD): Offload snapshots and integrates against HEAD, so make an initial commit first (for example `git commit --allow-empty -m "Initial commit"`), then start the job again';
+const unbornHeadError = (error) =>
+  /ambiguous argument 'HEAD'|unknown revision or path not in the working tree|bad revision 'HEAD'|Needed a single revision/i.test(
+    String(error?.message ?? ''),
+  );
 const MAX_PATHS = 128,
   MAX_TASK = 32_000,
   MAX_CRITERIA = 100,
@@ -575,6 +588,14 @@ const safeProviderFailure = (value) => {
   if (value.kind === 'attempt_timeout' && Number.isSafeInteger(value.timeoutMs) && value.timeoutMs >= 30_000 && value.timeoutMs <= 600_000)
     failure.timeoutMs = value.timeoutMs;
   if ((value.kind === 'request' || value.kind === 'response') && safeProviderFailureReason(value.reason)) failure.reason = value.reason;
+  if (value.kind === 'http' || value.kind === 'credit_exhausted') {
+    const errorType = safeProviderErrorSlug(value.errorType);
+    if (errorType) failure.errorType = errorType;
+    const errorCode = safeProviderErrorSlug(value.errorCode);
+    if (errorCode) failure.errorCode = errorCode;
+    const hint = safeProviderFailureHint(value.hint);
+    if (hint) failure.hint = hint;
+  }
   if (typeof value.retryable === 'boolean') failure.retryable = value.retryable;
   return failure;
 };
@@ -587,7 +608,11 @@ const providerFailureMessage = (failure) => {
     case 'redirect':
       return 'Provider redirect rejected';
     case 'http':
-      return failure.status ? `Provider request failed (HTTP ${failure.status})` : 'Provider request failed';
+      return failure.status
+        ? `Provider request failed (HTTP ${failure.status}${
+            failure.errorType ? ` ${failure.errorType}${failure.errorCode ? `/${failure.errorCode}` : ''}` : ''
+          })`
+        : 'Provider request failed';
     case 'sse_protocol':
       return 'Provider response stream was invalid';
     case 'sse_limit':
@@ -950,6 +975,7 @@ const JOB_INPUT_KEYS = [
   'verifierLoopback',
   'verifierInterpreter',
   'verifierInterpreterRoots',
+  'verifierDeveloperDir',
 ];
 const jobInput = (input) =>
   Object.fromEntries(JOB_INPUT_KEYS.flatMap((key) => (input[key] === undefined ? [] : [[key, structuredClone(input[key])]])));
@@ -1024,7 +1050,8 @@ export function validateJobRequest(input) {
       input.acceptVerifierBlockers !== undefined ||
       input.verifierMode !== undefined ||
       input.verifierTimeoutSec !== undefined ||
-      input.verifierInterpreter !== undefined)
+      input.verifierInterpreter !== undefined ||
+      input.verifierDeveloperDir !== undefined)
   )
     throw new Error('report jobs do not use verifier sandbox options');
   if (
@@ -1081,6 +1108,18 @@ export function validateJobRequest(input) {
     throw new Error('baseline-diff verification requires the macOS sandbox and cannot use unsafePolicyOnlyVerifier');
   if (input.verifierInterpreter != null) normalizeInterpreterDeclaration(input.verifierInterpreter);
   if (input.verifierInterpreterRoots != null) validateInterpreterRoots(input.verifierInterpreterRoots);
+  // Core resolves the declaration to a canonical developer dir; a raw caller
+  // value must at least name one, and is re-validated before every grant.
+  if (input.verifierDeveloperDir != null) {
+    if (typeof input.verifierDeveloperDir !== 'string') throw new Error('verifierDeveloperDir: must be an absolute path string');
+    try {
+      developerRootOf(input.verifierDeveloperDir);
+    } catch {
+      throw new Error(
+        'verifierDeveloperDir: must be an Xcode developer directory such as /Applications/Xcode.app/Contents/Developer, or /Library/Developer/CommandLineTools',
+      );
+    }
+  }
   validateExplicitRepoPath(input.repoPath);
   if (!validExecutionProfile(input.executionProfile)) throw new Error('executionProfile is invalid');
   // A spelling error in a safety cap must never be silently ignored and
@@ -1377,7 +1416,16 @@ export class JobManager {
     return this.config.git ? this.config.git.branch(repoPath) : git(repoPath, ['branch', '--show-current']);
   }
   async #head(repoPath) {
-    return this.config.git ? this.config.git.head(repoPath) : git(repoPath, ['rev-parse', 'HEAD']);
+    if (this.config.git) return this.config.git.head(repoPath);
+    try {
+      return git(repoPath, ['rev-parse', 'HEAD']);
+    } catch (error) {
+      // A repository with no commits yet has an unborn HEAD: there is no
+      // snapshot base to isolate or integrate against. Say so plainly rather
+      // than surfacing Git's "ambiguous argument 'HEAD'".
+      if (unbornHeadError(error)) throw new Error(UNBORN_HEAD_MESSAGE);
+      throw error;
+    }
   }
   async #primaryState(job, paths) {
     if (!this.snapshots.create || !safeRevertPaths(paths)) throw new Error('primary state cannot be safely reconciled');
@@ -3401,6 +3449,8 @@ export class JobManager {
       // A declared interpreter/virtualenv (verifierInterpreter): read and exec
       // only, for the verifier alone; never the worker's own run_command.
       ...interpreterPathsOption(job),
+      // A declared Xcode developer dir (verifierDeveloperDir): likewise.
+      ...developerDirOption(job),
       // Verifier-only: lets tools such as pytest stat() the worktree .git pointer (never read or write it).
       allowGitPointerMetadata: true,
       allowRootMetadata: true,
@@ -3937,6 +3987,7 @@ export class JobManager {
         ? { continuation: { resumable: false, reason: continuationBlocker(job) } }
         : {}),
       ...(job.mode !== 'report' ? publicVerifierInterpreter(job) : {}),
+      ...(job.mode !== 'report' ? publicVerifierDeveloperDir(job) : {}),
       ...(safeVerifyEnvironment(job.verifyEnvironment) ? { verifyEnvironment: safeVerifyEnvironment(job.verifyEnvironment) } : {}),
       ...(safeRepairSkipped(job.repairSkipped) ? { repairSkipped: safeRepairSkipped(job.repairSkipped) } : {}),
       ...(job.appliedUnverified ? { appliedUnverified: true } : {}),
@@ -4614,6 +4665,7 @@ export class JobManager {
       applyThenVerifyTimeoutSec,
       applyThenVerifyIn,
       applyThenVerifyTolerate,
+      applyThenVerifyTestOutput,
       unsafePolicyOnlyVerifier,
       signal,
     } = {},
@@ -4626,6 +4678,12 @@ export class JobManager {
       applyThenVerifyTolerate,
       unsafePolicyOnlyVerifier,
     });
+    // The repository's custom test-output templates, read by Core before any diff was applied.
+    if (plan?.tolerate && applyThenVerifyTestOutput && typeof applyThenVerifyTestOutput === 'object')
+      plan.testOutput = {
+        failureLine: applyThenVerifyTestOutput.failureLine,
+        summaryLine: applyThenVerifyTestOutput.summaryLine,
+      };
     const evidence = typeof verifiedBy === 'string' ? verifiedBy.trim() : '';
     // A command is an alternative to the primary's own evidence, so `verifiedBy`
     // is optional beside it; a malformed one is still refused rather than ignored.
@@ -5035,6 +5093,7 @@ export class JobManager {
               // Read-only primary: only the per-run temp directory is writable.
               writablePaths: [],
               ...interpreterPathsOption(job),
+              ...developerDirOption(job),
               allowGitPointerMetadata: true,
               allowRootMetadata: true,
               requireSandbox,
@@ -5051,7 +5110,7 @@ export class JobManager {
       });
       const tolerance =
         classified.outcome === 'FAILED' && plan.tolerate?.length
-          ? tolerateFailures(run?.result, plan.tolerate, { roots: [job.repoPath] })
+          ? tolerateFailures(run?.result, plan.tolerate, { roots: [job.repoPath], testOutput: plan.testOutput })
           : undefined;
       const toleratedPass = tolerance?.pass === true;
       const finishedAt = this.now().toISOString();
@@ -5066,6 +5125,7 @@ export class JobManager {
         // A tolerated run keeps its real (non-zero) exit code and names the
         // failures the caller accepted; a rejected tolerance keeps the failure
         // and says why it was not applied.
+        ...(tolerance && plan.testOutput ? { toleranceFormat: 'repo-testOutput' } : {}),
         ...(toleratedPass
           ? { tolerated: tolerance.tolerated, ...(tolerance.unused.length ? { toleratedUnused: tolerance.unused } : {}) }
           : tolerance
@@ -5237,6 +5297,7 @@ export class JobManager {
         writablePaths: [join(cwd, '**')],
         readablePaths: [dirname(cwd), ...isolatedDependencyReadPaths(cwd, job.repoPath)],
         ...interpreterPathsOption(job),
+        ...developerDirOption(job),
         allowGitPointerMetadata: true,
         allowRootMetadata: true,
         requireSandbox,

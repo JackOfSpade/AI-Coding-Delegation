@@ -80,6 +80,13 @@ const startProps = {
     description:
       'Python verifier: absolute path(s) of a virtualenv root or interpreter your testCommand runs (for example ["/Users/me/.venv"]). The sandbox otherwise cannot read or execute anything outside the worktree, so an undeclared venv fails with "Operation not permitted". The verifier (not the worker\'s run_command) gets READ and EXEC of that root and its base Python installation, never write. Rejected with an error, and no job, if the path is missing, not an interpreter/venv, a script or shim, inside the job\'s writable scope, or in a credential/home/host-config area (or outside a configured verifier.interpreterRoots). Call it by absolute path in testCommand (the worktree has no venv); the response echoes verifierInterpreter.accepted. Use only when health reports verifierInterpreter; offload_job with verifierInterpreter proves it runs first.',
   },
+  verifierDeveloperDir: {
+    type: 'string',
+    minLength: 1,
+    maxLength: 4_096,
+    description:
+      'Swift/Xcode verifier: the absolute Xcode developer directory your testCommand needs (for example "/Applications/Xcode.app/Contents/Developer"; health verifierSwift suggests one). The sandbox otherwise cannot read /Applications and pins DEVELOPER_DIR to the Command Line Tools, which have no XCTest. The verifier and applyThenVerify (never the worker\'s run_command) get READ and EXEC of that Xcode bundle and its license record, never write, and DEVELOPER_DIR points at it. Rejected with an error, and no job, unless it is an existing Xcode .../Contents/Developer (or the Command Line Tools) outside the repository. Xcode\'s default swiftbuild links without TMPDIR and is denied /tmp, so use `swift test --disable-sandbox --build-system native`. Use only when health reports verifierDeveloperDir.',
+  },
   verifierTimeoutSec: {
     type: 'integer',
     minimum: 5,
@@ -303,7 +310,7 @@ const TOOLS = [
         maxItems: 50,
         items: { type: 'string', minLength: 1, maxLength: 500 },
         description:
-          'Exact test names you have identified as environment-only failures (for example a test that hard-codes /tmp, which the sandbox denies by design). Requires applyThenVerify. A failing run still counts as passing only when its output parses completely (node:test/TAP/jest/vitest/pytest/go/cargo), every failing test is named here, no failure is unnamed, and at least one test passed; the server records the real non-zero exit code and the tolerated names, and the job stays DONE_UNVERIFIED. Otherwise the run reverts as usual and the result says why tolerance was not applied. Never name a test the worker changed or whose failure could be a regression. Use only when health reports applyThenVerifyTolerate.',
+          "Exact test names you have identified as environment-only failures (for example a test that hard-codes /tmp, which the sandbox denies by design). Requires applyThenVerify. A failing run still counts as passing only when its output parses completely (node:test/TAP/jest/vitest/pytest/go/cargo), every failing test is named here, no failure is unnamed, and at least one test passed; the server records the real non-zero exit code and the tolerated names, and the job stays DONE_UNVERIFIED. Otherwise the run reverts as usual and the result says why tolerance was not applied. Never name a test the worker changed or whose failure could be a regression. A custom runner's output is parsed with the repository's .offload.json testOutput templates (failureLine with {file}/{name}, summaryLine with {passed}/{failed}), read before the diff is applied. Use only when health reports applyThenVerifyTolerate.",
       },
       unsafePolicyOnlyVerifier: {
         type: 'boolean',
@@ -705,7 +712,8 @@ export function createMcpServer(
           Object.hasOwn(args, 'allowNetwork') ||
           args.verifierMode !== undefined ||
           args.verifierTimeoutSec !== undefined ||
-          args.verifierInterpreter !== undefined)
+          args.verifierInterpreter !== undefined ||
+          args.verifierDeveloperDir !== undefined)
       )
         throw new Error('report jobs do not run verifiers or allow network access');
       // Keep MCP's raw boundary aligned with Core/CLI before dispatching to a
@@ -762,6 +770,7 @@ export function createMcpServer(
             ...(args.verifierMode !== undefined ? { verifierMode: args.verifierMode } : {}),
             ...(args.verifierTimeoutSec !== undefined ? { verifierTimeoutSec: args.verifierTimeoutSec } : {}),
             ...(args.verifierInterpreter !== undefined ? { verifierInterpreter: args.verifierInterpreter } : {}),
+            ...(args.verifierDeveloperDir !== undefined ? { verifierDeveloperDir: args.verifierDeveloperDir } : {}),
             profile: args.profile,
             effort: args.effort,
             maxRepairRounds: args.maxRepairRounds,

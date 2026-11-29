@@ -341,6 +341,39 @@ test('Anthropic thinking replay state survives storage and redaction makes it no
   }
 });
 
+test('the thinking prefix fingerprint survives storage and context validation; a malformed or orphan one is refused', async () => {
+  const gitDir = tempDir();
+  const assistant = {
+    role: 'assistant',
+    content: '',
+    tool_calls: [{ id: 'read-1', type: 'function', function: { name: 'read_file', arguments: '{"path":"README.md"}' } }],
+    anthropic_content: [
+      { type: 'thinking', thinking: 'Read the local README.', signature: 'signed-thought' },
+      { type: 'tool_use', id: 'read-1', name: 'read_file', input: '{"path":"README.md"}' },
+    ],
+    thinking_prefix: '0123456789abcdef',
+  };
+  const result = { role: 'tool', tool_call_id: 'read-1', content: 'READ: README.md' };
+  try {
+    const store = new JobStore({ gitDir }).configureIntegrity({ requiredFor: () => true, keyForId: () => 'key' });
+    const job = await store.create({ task: 'prefix', ownedPaths: ['src/**'] });
+    await store.messagesBatch(job.id, [assistant, result]);
+    const restored = await store.readMessages(job.id);
+    assert.equal(restored[0].thinking_prefix, '0123456789abcdef');
+    assert.equal(new AgentContext(restored).snapshot()[0].thinking_prefix, '0123456789abcdef');
+    for (const bad of [
+      { ...assistant, thinking_prefix: 'not-hex' },
+      { ...assistant, thinking_prefix: '0123456789ABCDEF' },
+      (({ anthropic_content: _omit, ...rest }) => rest)(assistant),
+    ]) {
+      await assert.rejects(() => store.messagesBatch(job.id, [bad, result]), /invalid transcript message/);
+      assert.throws(() => new AgentContext([bad, result]), /invalid role or assistant content|Anthropic/);
+    }
+  } finally {
+    cleanup(gitDir);
+  }
+});
+
 test('OpenAI encrypted reasoning with token-shaped base64url runs survives storage byte-for-byte', async () => {
   const gitDir = tempDir();
   // Fernet-style ciphertext uses `-` and `_`, so a random run can look like a

@@ -592,7 +592,15 @@ export function workingTreeStatus(repoPath, { execFile = execFileSync } = {}) {
     if (sample.length < WORKING_TREE_SAMPLE_MAX && !denyShapedPath(path))
       sample.push(redactText(stripTerminalControls(`${x}${y} ${path}`)).slice(0, WORKING_TREE_PATH_MAX));
   }
-  return { clean: tally.changed === 0, ...tally, sample };
+  // A repository with no commits cannot be snapshotted: say so in health
+  // before a start is refused for it.
+  let unbornHead = false;
+  try {
+    git(primaryPath, ['rev-parse', '--verify', 'HEAD'], {}, { execFile: bounded(execFile) });
+  } catch {
+    unbornHead = true;
+  }
+  return { clean: tally.changed === 0, ...tally, sample, ...(unbornHead ? { unbornHead: true } : {}) };
 }
 
 /**

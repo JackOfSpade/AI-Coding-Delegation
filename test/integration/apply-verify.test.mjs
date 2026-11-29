@@ -7,6 +7,7 @@ import { dirname, join } from 'node:path';
 import { JobStore } from '../../src/store.mjs';
 import { JobManager } from '../../src/job-manager.mjs';
 import { gitPatchApplier, gitSnapshots } from '../../src/core.mjs';
+import { loadConfig } from '../../src/config.mjs';
 import { Runner } from '../../src/runner.mjs';
 import { sandboxAvailable } from '../../src/sandbox.mjs';
 import { cleanupIsolatedWorktree, createIsolatedWorktree, integrateRecordedTree, openIsolatedWorktree } from '../../src/worktree.mjs';
@@ -1499,6 +1500,66 @@ test('one untolerated failure reverts the diff and records why tolerance was not
       assert.equal(job.applyVerify.reverted, true);
       assert.equal(job.applyVerify.toleranceRejected, 'untolerated-failures');
       assert.match(await readReport(h), /Tolerance not applied: untolerated-failures \(failing tests you did not name: real regression\)/);
+    },
+  });
+});
+
+const CUSTOM_TEST_OUTPUT = { failureLine: 'FAIL {file} :: {name}:', summaryLine: '[TEST RUNNER] {passed} passed, {failed} failed' };
+const CUSTOM_NAME = 'scripts/tests/research-gate.js :: research gate [6 resume-job-source native resume]';
+const customStdout = [
+  '[TEST RUNNER] Deterministic smoke tests (2 groups)',
+  'PASS scripts/tests/platform-profiles.js (5/5 tests)',
+  'FAIL scripts/tests/research-gate.js :: research gate [6 resume-job-source native resume]: AssertionError [ERR_ASSERTION]: expected native',
+  'FAIL scripts/tests/research-gate.js (5/6 tests)',
+  '[TEST RUNNER] 263 passed, 1 failed',
+  '',
+].join('\n');
+const customCheck = () => ({
+  command: CHECK,
+  verdict: 'FAIL',
+  result: { code: 1, stdout: customStdout, stderr: '', sandbox: 'macos', durationMs: 900 },
+});
+
+test('a repo testOutput format lets a failing applyThenVerify be tolerated through the real apply path', async () => {
+  await run({
+    options: { check: customCheck },
+    run: async (h) => {
+      // Core reads the repository's .offload.json before the manager applies anything.
+      write(join(h.repo, '.offload.json'), JSON.stringify({ testOutput: CUSTOM_TEST_OUTPUT }));
+      const { repoConfig } = loadConfig({ configPath: join(h.repo, 'no-such-config.json'), repoPath: h.repo });
+      assert.deepEqual(repoConfig.testOutput, CUSTOM_TEST_OUTPUT);
+      const result = await h.manager.apply(
+        h.id,
+        via(CHECK, { applyThenVerifyTolerate: [CUSTOM_NAME], applyThenVerifyTestOutput: repoConfig.testOutput }),
+      );
+      assert.equal(result.applied, true);
+      assert.equal(result.status, 'DONE_UNVERIFIED');
+      assert.equal(result.applyThenVerify.outcome, 'PASSED');
+      assert.equal(result.applyThenVerify.exitCode, 1);
+      assert.deepEqual(result.applyThenVerify.tolerated, [CUSTOM_NAME]);
+      assert.equal(result.applyThenVerify.toleranceFormat, 'repo-testOutput');
+      assert.equal(result.applyThenVerify.toleranceRejected, undefined);
+      assert.equal(existsSync(join(h.repo, 'src', 'a.js')), true, 'the diff stays applied');
+      const job = await h.store.get(h.id);
+      assert.equal(job.applyVerify.toleranceFormat, 'repo-testOutput');
+      assert.deepEqual(job.applyVerify.tolerated, [CUSTOM_NAME]);
+    },
+  });
+});
+
+test('the same custom-format output is not tolerated without a testOutput format and the diff is reverted', async () => {
+  await run({
+    options: { check: customCheck },
+    run: async (h) => {
+      const result = await h.manager.apply(h.id, via(CHECK, { applyThenVerifyTolerate: [CUSTOM_NAME] }));
+      assert.equal(result.applied, false);
+      assert.equal(result.reverted, true);
+      assert.equal(result.applyThenVerify.outcome, 'FAILED');
+      assert.equal(result.applyThenVerify.exitCode, 1);
+      assert.notEqual(result.applyThenVerify.toleranceFormat, 'repo-testOutput');
+      assert.equal(result.applyThenVerify.tolerated, undefined);
+      assert.equal(typeof result.applyThenVerify.toleranceRejected, 'string');
+      assert.equal(existsSync(join(h.repo, 'src', 'a.js')), false, 'the diff is reverted');
     },
   });
 });

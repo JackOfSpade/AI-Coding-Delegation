@@ -4315,6 +4315,37 @@ test('a repoPath that git cannot resolve names git’s own reason, so a sandbox 
   }
 });
 
+test('a repository with no commits is refused with a clear unborn-HEAD reason before any job exists', async () => {
+  const fresh = await mkdtemp(`${tmpdir()}/offload-unborn-`);
+  const gitDir = await mkdtemp(`${tmpdir()}/offload-unborn-store-`);
+  try {
+    execFileSync('git', ['init', '-q', '-b', 'main'], { cwd: fresh });
+    let runs = 0;
+    const store = new JobStore({ gitDir });
+    const m = new JobManager({
+      store,
+      worker: { run: async () => (runs++, { status: 'DONE' }) },
+      runner: { verify: async () => ({ verdict: 'PASS', result: { code: 0, sandbox: 'macos' } }) },
+      snapshots: { create: async () => gitId, diff: async () => 'patch' },
+      config: { repoPath: fresh },
+    });
+    await assert.rejects(
+      () => m.start({ task: 'x', ownedPaths: ['src/**'], repoPath: fresh }),
+      (error) => {
+        assert.match(error.message, /^repository has no commits yet \(unborn HEAD\)/);
+        assert.match(error.message, /git commit --allow-empty/);
+        assert.doesNotMatch(error.message, /ambiguous argument/);
+        return true;
+      },
+    );
+    assert.equal(runs, 0);
+    assert.deepEqual(await store.list({ limit: 10 }), []);
+  } finally {
+    rmSync(fresh, { recursive: true, force: true });
+    rmSync(gitDir, { recursive: true, force: true });
+  }
+});
+
 test('a repair round that fails before its launch claim ends FAILED with the reason instead of staying QUEUED forever', async () => {
   const repo = makeRepo();
   const gitDir = await mkdtemp(`${tmpdir()}/offload-unclaimed-`);

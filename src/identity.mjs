@@ -63,6 +63,11 @@ export const RUNTIME_CAPABILITIES = Object.freeze({
   reportOutputSteer: true,
   reportCappedDraftSalvage: true,
   briefRedactionWarning: true,
+  providerErrorDetails: true,
+  applyThenVerifyTolerateFormat: true,
+  verifierDeveloperDir: true,
+  thinkingPrefixReplay: true,
+  unbornHeadRefusal: true,
 });
 
 const moduleDirectory = dirname(fileURLToPath(import.meta.url));

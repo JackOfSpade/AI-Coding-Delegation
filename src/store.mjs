@@ -7,7 +7,7 @@ import { redact as foundationRedact, redactBriefText, redactText, redactTokenSha
 import { validJobId } from './job-manager.mjs';
 import { pidAlive as defaultPidAlive } from './pid.mjs';
 import { getGitDir } from './lease.mjs';
-import { anthropicContentMatchesAssistant, validAnthropicContent } from './anthropic-content.mjs';
+import { anthropicContentMatchesAssistant, validAnthropicContent, validThinkingPrefix } from './anthropic-content.mjs';
 import { validOpenAIReasoning } from './openai-reasoning.mjs';
 
 // Keep the accounting exception shared with the foundation redactor. A
@@ -1415,6 +1415,7 @@ function validMessage(value) {
       (value.reasoning_content === undefined || value.reasoning_content === null || messageText(value.reasoning_content)) &&
       (value.anthropic_content === undefined ||
         (validAnthropicContent(value.anthropic_content) && anthropicContentMatchesAssistant(value.anthropic_content, value))) &&
+      (value.thinking_prefix === undefined || (value.anthropic_content !== undefined && validThinkingPrefix(value.thinking_prefix))) &&
       (value.openai_reasoning === undefined || validOpenAIReasoning(value.openai_reasoning)) &&
       (value.tool_calls === undefined ||
         (Array.isArray(value.tool_calls) &&
@@ -1423,7 +1424,7 @@ function validMessage(value) {
           value.tool_calls.every(validCall) &&
           new Set(value.tool_calls.map((call) => call.id)).size === value.tool_calls.length)) &&
       Object.keys(value).every((key) =>
-        ['role', 'content', 'reasoning_content', 'anthropic_content', 'openai_reasoning', 'tool_calls'].includes(key),
+        ['role', 'content', 'reasoning_content', 'anthropic_content', 'thinking_prefix', 'openai_reasoning', 'tool_calls'].includes(key),
       )
     );
   return (

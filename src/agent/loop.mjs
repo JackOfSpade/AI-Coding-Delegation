@@ -21,7 +21,13 @@ import {
 import { extractPartialStringField } from '../partial-json.mjs';
 import { FAILURE_ERRORS, isWallTimeout, summarizeToolFailure, toolErrorHint } from '../failure.mjs';
 import { MAX_BATCH_COMMAND_SEC } from '../timing.mjs';
-import { anthropicContentMatchesAssistant, cloneAnthropicContent, validAnthropicContent } from '../anthropic-content.mjs';
+import {
+  anthropicContentMatchesAssistant,
+  cloneAnthropicContent,
+  hasAnthropicThinking,
+  thinkingPrefixFingerprint,
+  validAnthropicContent,
+} from '../anthropic-content.mjs';
 import { cloneOpenAIReasoning, validOpenAIReasoning } from '../openai-reasoning.mjs';
 import { plainObject } from '../plain-object.mjs';
 import { reviewPacketCorrection } from '../review-packet.mjs';
@@ -1290,6 +1296,9 @@ export class AgentLoop {
           if (!anthropicContentMatchesAssistant(anthropicContent, assistant))
             throw new Error('Provider Anthropic replay does not match its assistant response');
           assistant.anthropic_content = anthropicContent;
+          // Record which earlier tool results this request carried elided, so a
+          // later replay can tell whether the thinking signature's prefix still holds.
+          if (hasAnthropicThinking(anthropicContent)) assistant.thinking_prefix = thinkingPrefixFingerprint(messagesForTurn);
         }
         // Encrypted OpenAI reasoning items carry no tool ids; the Responses
         // adapter replays them ahead of this message's function calls.
