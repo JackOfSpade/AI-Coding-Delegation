@@ -1,4 +1,5 @@
 import { ProviderError } from './openai-chat.mjs';
+import { MAX_PROVIDER_ROUTES } from '../model-policy.mjs';
 
 /**
  * Walk an ordered route chain, advancing only after an uncharged, explicit
@@ -10,10 +11,10 @@ export class CreditFallbackProvider {
     if (
       !Array.isArray(routes) ||
       routes.length < 2 ||
-      routes.length > 3 ||
+      routes.length > MAX_PROVIDER_ROUTES ||
       routes.some((route) => !route?.provider?.chat || typeof route.model !== 'string' || !route.model)
     )
-      throw new TypeError('2 to 3 routes with providers and concrete models are required');
+      throw new TypeError(`2 to ${MAX_PROVIDER_ROUTES} routes with providers and concrete models are required`);
     if (!Number.isSafeInteger(stage) || stage < 0 || stage >= routes.length) throw new TypeError('stage must index a route');
     this.routes = routes.map(({ provider, model }) => ({ provider, model }));
     this.stage = stage;

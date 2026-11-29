@@ -2,7 +2,7 @@ import { closeSync, constants, fstatSync, lstatSync, openSync, readSync } from '
 import { homedir } from 'node:os';
 import { dirname, isAbsolute, join, posix, resolve, win32 } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
-import { isSupportedProviderType, modelPolicyViolation } from './model-policy.mjs';
+import { MAX_PROVIDER_ROUTES, isSupportedProviderType, modelPolicyViolation } from './model-policy.mjs';
 import { plainObject } from './plain-object.mjs';
 import { sameStatFields } from './stat-identity.mjs';
 
@@ -346,7 +346,8 @@ export function validateConfig(config) {
       if (chain.includes(next)) throw new ConfigError(`Profile ${name} has a fallback cycle`, 'E_CONFIG_PROFILE');
       chain.push(next);
     }
-    if (chain.length > 3) throw new ConfigError(`Profile ${name} fallback chain exceeds 3 routes`, 'E_CONFIG_PROFILE');
+    if (chain.length > MAX_PROVIDER_ROUTES)
+      throw new ConfigError(`Profile ${name} fallback chain exceeds ${MAX_PROVIDER_ROUTES} routes`, 'E_CONFIG_PROFILE');
     const violation = modelPolicyViolation({
       type: config.providers[profile.provider].type,
       baseUrl: config.providers[profile.provider].baseUrl,

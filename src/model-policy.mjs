@@ -11,6 +11,10 @@
  */
 
 /** The one model a DeepSeek endpoint may be asked for. */
+// A profile chain holds at most this many routes (primary plus fallbacks), so
+// two keys for one provider (say two Anthropic keys) fit between the primary
+// and the final Flash route.
+export const MAX_PROVIDER_ROUTES = 4;
 export const OFFLOAD_DEEPSEEK_MODEL = 'deepseek-flash';
 export const OFFLOAD_DEEPSEEK_LATEST_FLASH = 'latest-flash';
 export const OFFLOAD_OPENAI_LATEST_TERRA = 'latest-terra';

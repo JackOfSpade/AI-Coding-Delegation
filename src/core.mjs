@@ -70,6 +70,7 @@ import { checkReviewPacket } from './review-packet.mjs';
 import { loadPricing } from './pricing-registry.mjs';
 import {
   assertModelAllowed,
+  MAX_PROVIDER_ROUTES,
   OFFLOAD_ANTHROPIC_LATEST_SONNET,
   OFFLOAD_ANTHROPIC_LATEST_OPUS,
   isDeepSeekEndpoint,
@@ -1149,12 +1150,12 @@ export function createCore({ store, runner, worker, snapshots, leases, config = 
       const providerConfig = loaded.config.providers[profile.provider];
       if (!isSupportedProviderType(providerConfig?.type))
         throw new Error(`unsupported provider type: ${providerConfig?.type || 'missing'}`);
-      // The whole chain is snapshotted: primary plus up to two fallbacks, each
+      // The whole chain is snapshotted: primary plus up to three fallbacks, each
       // taken only after the previous route's explicit credit exhaustion.
       const chain = [{ name: profile.provider, profile, providerConfig }];
       for (
         let next = profile.fallback, seen = new Set([profileName]);
-        next && chain.length < 3 && !seen.has(next);
+        next && chain.length < MAX_PROVIDER_ROUTES && !seen.has(next);
         next = chain.at(-1).profile.fallback
       ) {
         seen.add(next);

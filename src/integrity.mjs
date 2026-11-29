@@ -2,6 +2,7 @@ import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
 import { basename, dirname, join, resolve } from 'node:path';
 import { constants, existsSync, lstatSync, realpathSync } from 'node:fs';
 import { chmod, lstat, mkdir, open, writeFile } from 'node:fs/promises';
+import { MAX_PROVIDER_ROUTES } from './model-policy.mjs';
 import { WINDOWS_INTEGRITY_ROOT_CREDENTIAL } from './secrets.mjs';
 import { sameStatFields, sameStatValue } from './stat-identity.mjs';
 
@@ -223,7 +224,8 @@ export function validCredentialFingerprint(value) {
   );
 }
 export function validCredentialFingerprints(value) {
-  return Array.isArray(value) && value.length >= 1 && value.length <= 2 && value.every(validCredentialFingerprint);
+  // One fingerprint per fallback route.
+  return Array.isArray(value) && value.length >= 1 && value.length <= MAX_PROVIDER_ROUTES - 1 && value.every(validCredentialFingerprint);
 }
 export function sameCredentialFingerprint(left, right) {
   if (!validCredentialFingerprint(left) || !validCredentialFingerprint(right)) return false;

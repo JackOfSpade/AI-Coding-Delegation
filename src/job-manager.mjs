@@ -7,7 +7,13 @@ import { auditTestAssertions } from './test-assertion-audit.mjs';
 import { escapeRegExp, matchesAny, normalizePath, pathsOverlap } from './glob.mjs';
 import { pidAlive } from './pid.mjs';
 import { parseKeyRef } from './secrets.mjs';
-import { isDeepSeekEndpoint, isOpenAIEndpoint, isSupportedProviderType, modelPolicyViolation } from './model-policy.mjs';
+import {
+  MAX_PROVIDER_ROUTES,
+  isDeepSeekEndpoint,
+  isOpenAIEndpoint,
+  isSupportedProviderType,
+  modelPolicyViolation,
+} from './model-policy.mjs';
 import { isMalformedToolJsonFailure, safeProviderFailureReason } from './provider/openai-chat.mjs';
 import { diffTreeFiles, diffTrees, git as snapshotGit } from './git-snapshot.mjs';
 import { changedLinesFromDiff, changedTestNames, failingTestChanged } from './changed-tests.mjs';
@@ -778,8 +784,8 @@ function validExecutionProfile(value) {
   };
   if (!one(value)) return false;
   if (value.fallbacks !== undefined) {
-    // Primary plus at most two fallbacks; the singular field mirrors the first.
-    if (!Array.isArray(value.fallbacks) || value.fallbacks.length < 1 || value.fallbacks.length > 2) return false;
+    // Primary plus at most MAX_PROVIDER_ROUTES - 1 fallbacks; the singular field mirrors the first.
+    if (!Array.isArray(value.fallbacks) || value.fallbacks.length < 1 || value.fallbacks.length > MAX_PROVIDER_ROUTES - 1) return false;
     if (!value.fallbacks.every((route) => one(route, true))) return false;
     if (value.fallback === undefined || JSON.stringify(value.fallback) !== JSON.stringify(value.fallbacks[0])) return false;
     return true;

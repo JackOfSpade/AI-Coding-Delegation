@@ -3935,7 +3935,7 @@ test("offload_wait stays bounded when another live process holds an orphan's job
   }
   assert.equal(status, 'FAILED');
 });
-test('executionProfile accepts a legacy single fallback or a mirrored chain of at most two fallbacks', async () => {
+test('executionProfile accepts a legacy single fallback or a mirrored chain of at most three fallbacks', async () => {
   const m = await manager({ run: async () => ({ status: 'DONE' }) });
   const route = (model, baseUrl = 'https://provider.example.test/v1') => ({
     type: 'openai-chat',
@@ -3950,10 +3950,11 @@ test('executionProfile accepts a legacy single fallback or a mirrored chain of a
     m.start({ task: 'x', ownedPaths: ['src/**'], executionProfile, repoPath: process.cwd() }, { launch: false });
   await attempt({ ...primary, fallback: second });
   await attempt({ ...primary, fallback: second, fallbacks: [second, third] });
+  await attempt({ ...primary, fallback: second, fallbacks: [second, third, route('fourth-model')] });
   for (const bad of [
     { ...primary, fallbacks: [second] },
     { ...primary, fallback: third, fallbacks: [second] },
-    { ...primary, fallback: second, fallbacks: [second, third, route('fourth-model')] },
+    { ...primary, fallback: second, fallbacks: [second, third, route('fourth-model'), route('fifth-model')] },
     { ...primary, fallback: second, fallbacks: [] },
     { ...primary, fallback: second, fallbacks: [{ ...second, fallback: third }] },
     { ...primary, fallback: second, fallbacks: [{ ...second, fallbacks: [third] }] },

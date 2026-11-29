@@ -111,14 +111,16 @@ test('Windows root uses one fixed vault item and a create race re-reads the winn
   assert.equal(validCredentialFingerprint(credentialFingerprint(root.value, 'credential')), true);
 });
 
-test('fallback credential fingerprint lists hold one or two valid fingerprints only', () => {
+test('fallback credential fingerprint lists hold one to three valid fingerprints only', () => {
   const root = 'a'.repeat(43);
   const one = credentialFingerprint(root, 'first');
   const two = credentialFingerprint(root, 'second');
   assert.equal(validCredentialFingerprints([one]), true);
   assert.equal(validCredentialFingerprints([one, two]), true);
+  // Three fallbacks: e.g. two Anthropic keys and Flash behind an OpenAI primary.
+  assert.equal(validCredentialFingerprints([one, two, one]), true);
   assert.equal(validCredentialFingerprints([]), false);
-  assert.equal(validCredentialFingerprints([one, two, one]), false);
+  assert.equal(validCredentialFingerprints([one, two, one, two]), false);
   assert.equal(validCredentialFingerprints([one, { ...two, extra: 1 }]), false);
   assert.equal(validCredentialFingerprints(one), false);
 });

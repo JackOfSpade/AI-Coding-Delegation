@@ -360,7 +360,7 @@ test('verifier duration thresholds are optional bounded numbers', () => {
     assert.throws(() => validateConfig(withVerifier(bad)), /verifier\.(?:minDurationFraction|expectedMsPerKiB)/, JSON.stringify(bad));
 });
 
-test('profile fallback chains reject cycles and more than three routes', () => {
+test('profile fallback chains reject cycles and more than four routes', () => {
   const base = structuredClone(DEFAULT_CONFIG);
   validateConfig(base);
   assert.throws(
@@ -371,11 +371,23 @@ test('profile fallback chains reject cycles and more than three routes', () => {
   long.profiles.flash.fallback = 'claude-opus';
   long.profiles['claude-opus'].fallback = 'claude-sonnet';
   long.profiles['claude-sonnet'].fallback = 'opus';
-  delete long.profiles.opus.fallback;
-  assert.throws(() => validateConfig(long), /exceeds 3 routes|cycle/);
+  long.profiles.opus.fallback = 'sonnet';
+  delete long.profiles.sonnet.fallback;
+  assert.throws(() => validateConfig(long), /exceeds 4 routes|cycle/);
+  // opus -> claude-opus -> claude-sonnet -> flash: four routes are allowed,
+  // e.g. two Anthropic keys between the OpenAI primary and Flash.
   const four = structuredClone(base);
   four.profiles['claude-opus'].fallback = 'claude-sonnet';
-  assert.throws(() => validateConfig(four), /exceeds 3 routes/);
+  validateConfig(four);
+  const twoKeys = structuredClone(base);
+  twoKeys.providers.anthropic2 = { ...twoKeys.providers.anthropic, keyRef: 'keychain:offload-anthropic2' };
+  twoKeys.profiles['claude-sonnet-2'] = { provider: 'anthropic2', model: 'latest-sonnet', fallback: 'flash' };
+  twoKeys.profiles['claude-sonnet'].fallback = 'claude-sonnet-2';
+  validateConfig(twoKeys);
+  // opus -> claude-opus -> claude-sonnet -> claude-sonnet-2 -> flash: five.
+  const five = structuredClone(twoKeys);
+  five.profiles['claude-opus'].fallback = 'claude-sonnet';
+  assert.throws(() => validateConfig(five), /exceeds 4 routes/);
 });
 
 // Command profiles as the a548949 (Claude -> Flash) and d5c7358 (Claude -> GPT

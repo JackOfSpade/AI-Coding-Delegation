@@ -3233,7 +3233,8 @@ async function routedCore(path, { line = 'sonnet', behave, models = OPENAI_MODEL
       await new Promise((resolve) => setTimeout(resolve, 5));
     }
     const stored = await holder.core.manager.store.get(holder.id);
-    calls.push({ host, body, stage: stored.providerStage, creditFallback: stored.creditFallback });
+    const apiKey = options.headers instanceof Headers ? options.headers.get('x-api-key') : options.headers?.['x-api-key'];
+    calls.push({ host, body, stage: stored.providerStage, creditFallback: stored.creditFallback, apiKey });
     return behave(host, calls.filter((call) => call.host === host).length, body);
   };
   const core = createCore({
@@ -3347,6 +3348,105 @@ test('an immediate double hop persists each stage before spending on that route'
     const report = await harness.core.manager.store.readArtifact(started.jobId, 'report.md');
     assert.match(report, /provider transition: gpt-6\.1-terra -> claude-sonnet-5-5 \(explicit credit exhaustion/);
     assert.match(report, /provider transition: claude-sonnet-5-5 -> deepseek-flash \(explicit credit exhaustion/);
+  } finally {
+    await harness.close();
+    await rm(path, { recursive: true, force: true });
+  }
+});
+
+// Two Anthropic keys (say two accounts) sit between the OpenAI primary and
+// Flash; Flash is reached only after both keys explicitly report no credit.
+const twoAnthropicKeys = (configured) => {
+  configured.providers.anthropic2 = { ...configured.providers.anthropic, keyRef: 'keychain:offload-anthropic2' };
+  configured.profiles['claude-sonnet-2'] = { provider: 'anthropic2', model: 'latest-sonnet', fallback: 'flash' };
+  configured.profiles['claude-sonnet'].fallback = 'claude-sonnet-2';
+};
+const keyPerRef = (keyRef) => `key-for-${keyRef}`;
+
+test('a second Anthropic key is tried before Flash and each hop is persisted before spend', async () => {
+  const path = await repo('offload-two-anthropic-keys-');
+  const harness = await routedCore(path, {
+    mutate: twoAnthropicKeys,
+    resolveKey: keyPerRef,
+    behave: (host) => {
+      if (host === 'openai') return openaiCredit(402, 'insufficient_quota');
+      if (host === 'anthropic') return anthropicCredit();
+      return sseResponse('deepseek-flash', [reportFinish(), usageChunk]);
+    },
+  });
+  try {
+    const started = await harness.core.start(reviewInput(path));
+    harness.holder.id = started.jobId;
+    const done = await harness.core.wait(started.jobId, { repoPath: path, timeoutSec: TERMINAL_WAIT_SEC });
+    assert.equal(done.status, 'DONE_UNVERIFIED', JSON.stringify(done));
+    assert.deepEqual(
+      harness.calls.map((call) => [call.host, call.stage ?? 0, call.apiKey ?? null]),
+      [
+        ['openai', 0, null],
+        ['anthropic', 1, 'key-for-keychain:offload-anthropic'],
+        ['anthropic', 2, 'key-for-keychain:offload-anthropic2'],
+        ['deepseek', 3, null],
+      ],
+    );
+    assert.equal(done.providerStage, 3);
+    assert.deepEqual(
+      done.routes.map((route) => route.model),
+      ['gpt-6.1-terra', 'claude-sonnet-5-5', 'claude-sonnet-5-5', 'deepseek-flash'],
+    );
+    const job = await harness.core.manager.store.get(started.jobId);
+    assert.equal(job.executionProfile.fallbacks.length, 3);
+    assert.equal(job.fallbackCredentialFingerprints.length, 3);
+    assert.equal(job.providerTransitions.length, 3);
+  } finally {
+    await harness.close();
+    await rm(path, { recursive: true, force: true });
+  }
+});
+
+test('the second Anthropic key answering keeps the job off Flash', async () => {
+  const path = await repo('offload-two-anthropic-keys-stop-');
+  const harness = await routedCore(path, {
+    mutate: twoAnthropicKeys,
+    resolveKey: keyPerRef,
+    behave: (host) => {
+      assert.notEqual(host, 'deepseek', 'Flash must not be reached while the second key has credit');
+      if (host === 'openai') return openaiCredit(402, 'insufficient_quota');
+      // Decide by the key the request carried: the first account is empty.
+      if (harness.calls.at(-1).apiKey === 'key-for-keychain:offload-anthropic') return anthropicCredit();
+      return anthropicToolResponse('claude-sonnet-5-5', 'finish-report', 'finish', {
+        summary: 'done',
+        report: 'Reviewed.',
+        concerns: [],
+        testsRun: [],
+      });
+    },
+  });
+  try {
+    const started = await harness.core.start(reviewInput(path));
+    harness.holder.id = started.jobId;
+    const done = await harness.core.wait(started.jobId, { repoPath: path, timeoutSec: TERMINAL_WAIT_SEC });
+    assert.equal(done.status, 'DONE_UNVERIFIED', JSON.stringify(done));
+    assert.deepEqual(
+      harness.calls.map((call) => [call.host, call.stage ?? 0]),
+      [
+        ['openai', 0],
+        ['anthropic', 1],
+        ['anthropic', 2],
+      ],
+    );
+    assert.equal(harness.calls[2].apiKey, 'key-for-keychain:offload-anthropic2');
+    assert.equal(done.providerStage, 2);
+    assert.equal(done.reportResult.text, 'Reviewed.');
+    // A later start skips only the exhausted routes: it begins on the second key.
+    harness.calls.length = 0;
+    const next = await harness.core.start(reviewInput(path));
+    harness.holder.id = next.jobId;
+    const nextDone = await harness.core.wait(next.jobId, { repoPath: path, timeoutSec: TERMINAL_WAIT_SEC });
+    assert.equal(nextDone.status, 'DONE_UNVERIFIED', JSON.stringify(nextDone));
+    assert.deepEqual(
+      harness.calls.map((call) => [call.host, call.stage ?? 0, call.apiKey]),
+      [['anthropic', 2, 'key-for-keychain:offload-anthropic2']],
+    );
   } finally {
     await harness.close();
     await rm(path, { recursive: true, force: true });
