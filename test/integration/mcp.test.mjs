@@ -112,6 +112,8 @@ test('MCP lists exact tools, initializes, pings and dispatches', async () => {
     unbornHeadRefusal: true,
     processInspectionSuiteBlocking: true,
     preexistingApplyCommand: true,
+    observedTurnExtension: true,
+    codeShapedHeaderValues: true,
   });
   assert.ok(
     values.some((value) => value.id === null && value.result?.tools),

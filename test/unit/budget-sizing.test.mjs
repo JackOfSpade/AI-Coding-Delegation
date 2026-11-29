@@ -98,6 +98,33 @@ test('recommendTurns reproduces the worked examples and scales with range, mode 
   assert.equal(recommendTurns({ files: [], ownedCount: 500 }).rawTurns, 6 + 4 + 2 * 16);
 });
 
+test('resolveTurnBudget warns when a default cap on a route with no per-turn estimate is far below what maxUsd covers', () => {
+  // Field: the Sonnet UI job had the default 80 turns and maxUsd $8 (about 160 turns at $0.05).
+  const wide = resolveTurnBudget({ configured: 80, recommended: 59, readTurns: 20, maxUsd: 8 });
+  assert.equal(wide.maxTurns, 80);
+  assert.equal(wide.warnings.length, 1);
+  assert.match(
+    wide.warnings[0],
+    /^the default turn cap 80 is likely to stop this job before budget\.maxUsd 8 does: at a typical ~\$0\.05 per turn maxUsd covers about 160 turns/,
+  );
+  assert.match(wide.warnings[0], /extends it once by up to half/);
+  assert.match(wide.warnings[0], /budget\.turnPolicy:"auto" as a floor/);
+  // Below wide headroom ($4 covers exactly the 80-turn cap), no warning.
+  assert.deepEqual(resolveTurnBudget({ configured: 80, recommended: 59, maxUsd: 4 }).warnings, []);
+  // A caller-chosen cap, the Flash route (sized from maxUsd already), a cap at the
+  // automatic ceiling, or no maxUsd: no warning.
+  assert.ok(
+    !resolveTurnBudget({ requested: 80, configured: 80, recommended: 59, maxUsd: 8 }).warnings.some((w) => /default turn cap/.test(w)),
+  );
+  assert.ok(
+    !resolveTurnBudget({ configured: 80, recommended: 59, maxUsd: 8, turnUsdEstimate: FLASH_TURN_USD_ESTIMATE }).warnings.some((w) =>
+      /default turn cap/.test(w),
+    ),
+  );
+  assert.deepEqual(resolveTurnBudget({ configured: 80, recommended: 250, maxUsd: 100 }).warnings.length, 1, 'only the ceiling warning');
+  assert.deepEqual(resolveTurnBudget({ configured: 80, recommended: 59 }).warnings, []);
+});
+
 test('resolveTurnBudget: omitted turns scale (never below the configured default), explicit turns are honored and flagged', () => {
   const scaled = resolveTurnBudget({ configured: 20, recommended: 54, readTurns: 31 });
   assert.deepEqual(scaled, { maxTurns: 54, turnsSource: 'scaled', turnPolicy: 'auto', warnings: [] });

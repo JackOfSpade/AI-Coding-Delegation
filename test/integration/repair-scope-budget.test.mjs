@@ -211,9 +211,26 @@ test('a $2 Flash job at its 200-turn cap with $0.20 spent is extended by its obs
   }
 });
 
-test('no extension on a non-Flash route, a caller-fixed cap, a mostly spent budget, or a round without in-scope edits', async () => {
+test('a GPT/Claude route (no per-turn estimate) at its default cap with most of maxUsd unspent is extended, sized by observed spend', async () => {
+  // Field: three of five large Sonnet write jobs stopped on the default 80-turn cap with most of maxUsd unspent.
+  const run = await flashJob({ profile: TERRA });
+  try {
+    assert.equal(run.startCap, 80);
+    assert.deepEqual(run.events, [{ extraTurns: 40, wrapUp: true }, undefined], 'granted once, at the turn before the cap');
+    assert.equal(run.stored.budget.maxTurns, 120, 'the raised cap is durable');
+    assert.equal(run.stored.budget.maxUsd, 3, 'maxUsd is never raised');
+    const ext = run.done.budgetSizing.autoExtended;
+    assert.deepEqual([ext.extraTurns, ext.fromMaxTurns, ext.toMaxTurns], [40, 80, 120]);
+    assert.ok(ext.turnUsd > 0, `observed basis: ${ext.turnUsd}`);
+    assert.match(run.stored.budgetSizing.warnings.join(' '), /auto-extended once by 40 \(80 -> 120\)[^;]*twice the observed average/);
+    assert.equal(run.done.status, 'DONE_VERIFIED');
+  } finally {
+    cleanup(run.repo);
+  }
+});
+
+test('no extension on a caller-fixed cap, a mostly spent budget, or a round without in-scope edits', async () => {
   const cases = [
-    ['a non-Flash route', { profile: TERRA }],
     ['a caller-fixed maxTurns', { policy: 'fixed', budget: { maxTurns: 60 } }],
     ['at least half of maxUsd spent', { cost: 1.5 }],
     ['no in-scope changes', { changes: false }],

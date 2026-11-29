@@ -17,6 +17,11 @@ export const WORKER_REPORT_ELISION_RULE =
 // Standing instruction added to every worker brief (write and report): weak
 // tests that pass for the wrong reason are the commonest quality miss.
 export const WORKER_TEST_QUALITY_RULE = 'Assertions must be falsifiable; no substring checks that match unrelated text.';
+// Field evidence: a lessons job used 151 turns against 59 recommended and its
+// second continuation ran out of turns while only tests remained; large write
+// jobs stopped on the turn cap after polishing finished code.
+export const WORKER_COMPLETION_ORDER_RULE =
+  'Order of work: first the required behavior, then the tests the task asks for, and only then optional polish (renames, restyling, comments, refactors the task did not request). Never polish while required tests are still unwritten. When only verification remains (edits and tests are written, and the server verifier or the primary will run the checks), call finish rather than reviewing, re-reading or re-running; name any check you could not run in finish.concerns.';
 export const WORKER_ASSERTION_PRESERVATION_RULE =
   'Never edit, remove, weaken, or invert an existing assertion solely to make your change pass. Preserve its original behavioral intent; if it conflicts with the requested change, leave the assertion unchanged and report the conflict in finish.concerns. An exception requires the primary to explicitly identify the incorrect assertion and specify its intended correction; a passing check alone is never authorization.';
 export const WORKER_VERIFIER_INTERPRETER_RULE =
@@ -159,6 +164,7 @@ export async function buildSystemPrompt({
       : 'Read files before editing them. Keep changes focused. Shell commands are unavailable for this job; report tests that you could not run.',
     `read_file's limit is a byte count of at most ${DEFAULT_READ_CAP} per call (omit it for that default); a call returns at most about ${DEFAULT_OUTPUT_CAP} characters, so page through a large file by continuing at the exact offset N printed after [truncated; next offset N].`,
     WORKER_TEST_QUALITY_RULE,
+    reportMode ? '' : WORKER_COMPLETION_ORDER_RULE,
     WORKER_ASSERTION_PRESERVATION_RULE,
     WORKER_VERIFIER_INTERPRETER_RULE,
     WORKER_GENERATOR_DEPENDENCY_RULE,

@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { AgentLoop, MISSING_REPORT_CORRECTION } from '../../src/agent/loop.mjs';
+import { AgentLoop, MISSING_REPORT_CORRECTION, TURN_CAP_NOTICE_MIN_CAP, turnCapNotice, turnCapNoticeTurns } from '../../src/agent/loop.mjs';
 import { AgentContext } from '../../src/agent/context.mjs';
 import { LocalTools, availableToolDefinitions } from '../../src/agent/tools.mjs';
 import { buildSystemPrompt } from '../../src/agent/prompt.mjs';
@@ -5264,6 +5264,60 @@ test('a job on course for its reservation warns from observed spend, and tells a
   assert.equal(
     unlimited.events.some((event) => event.budgetOutlook || event.action === 'budget_notice'),
     false,
+  );
+});
+
+test('a write worker with edits gets one turn-cap notice a few turns before its cap; a worker without edits or a small cap gets none', async () => {
+  const run = async ({ maxTurns = 30, write = true } = {}) => {
+    const events = [];
+    const requests = [];
+    const result = await new AgentLoop({
+      provider: {
+        async *chat({ messages }) {
+          requests.push(structuredClone(messages));
+          const index = requests.length;
+          yield {
+            toolCalls: [
+              write ? call('write_file', '{"path":"a.js","content":"x"}', `w${index}`) : call('read_file', '{"path":"a.js"}', `r${index}`),
+            ],
+          };
+          yield { usage: { inputTokens: 10, outputTokens: 2, cacheHitTokens: 0, cacheMissTokens: 10 } };
+        },
+      },
+      tools: recordingFinish([]),
+      model: 'm',
+      maxTurns,
+      progress: (event) => events.push(event),
+    }).run({ task: 'x' });
+    return { result, events, requests };
+  };
+  const { result, events, requests } = await run();
+  assert.equal(result.status, 'BUDGET');
+  const noticeEvents = events.filter((event) => event.action === 'turn_cap_notice');
+  assert.equal(noticeEvents.length, 1, 'the worker is told once');
+  // 10% of a 30-turn cap: the notice follows turn 27, with 3 turns left.
+  assert.equal(noticeEvents[0].turn, 30 - turnCapNoticeTurns(30));
+  const notices = requests.at(-1).filter((message) => message.role === 'user' && message.content.startsWith('Turn notice:'));
+  assert.equal(notices.length, 1);
+  assert.equal(notices[0].content, turnCapNotice(3));
+  assert.match(
+    notices[0].content,
+    /3 model turns remain.*Write any tests the task still requires now, skip optional polish, and call finish/,
+  );
+  assertToolProtocol(requests.at(-1));
+  assert.deepEqual([turnCapNoticeTurns(20), turnCapNoticeTurns(80), turnCapNoticeTurns(400)], [3, 8, 10]);
+
+  const unwritten = await run({ write: false });
+  assert.equal(
+    unwritten.events.some((event) => event.action === 'turn_cap_notice'),
+    false,
+    'no edits: no notice',
+  );
+  const small = await run({ maxTurns: TURN_CAP_NOTICE_MIN_CAP - 1 });
+  assert.equal(
+    small.events.some((event) => event.action === 'turn_cap_notice'),
+    false,
+    'a small cap: no notice',
   );
 });
 

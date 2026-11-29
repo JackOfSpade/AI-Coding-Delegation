@@ -120,6 +120,35 @@ test('source token properties and placeholders are not credential headers', () =
   assert.equal(redactText('Token: actual-secret\nPassword: another-secret'), 'Token: [REDACTED]\nPassword: [REDACTED]');
 });
 
+test('a bare token/secret/password line with a code-shaped value is source, not a credential header', () => {
+  const kept = [
+    '  token: string,',
+    '  token: InlineToken | null',
+    '  password: string;',
+    '  secret: Array<Buffer> | undefined',
+    '  token: {',
+    '    token: match[1],',
+    '  token: process.env.TOKEN,',
+    '  token: token,',
+    'token: Token',
+  ];
+  for (const line of kept) {
+    assert.equal(redactText(line), line, line);
+    assert.equal(redactText(`function f(\n${line}\n) {}`), `function f(\n${line}\n) {}`, line);
+  }
+  const redacted = [
+    ['Token: actual-secret', 'Token: [REDACTED]'],
+    ['  token: 9f8e7d6c5b4a', '  token: [REDACTED]'],
+    ['password: hunter2', 'password: [REDACTED]'],
+    ['  token: "abcdef"', '  token: [REDACTED]'],
+    ['  token: string = defaultToken', '  token: [REDACTED]'],
+    [`  token: ${'A'.repeat(200)}`, '  token: [REDACTED]'],
+    // A named header never takes the code exemption.
+    ['Authorization: string', 'Authorization: [REDACTED]'],
+  ];
+  for (const [input, output] of redacted) assert.equal(redactText(input), output, input);
+});
+
 test('token shapes require a credential separator and known secrets still redact in opaque signatures', () => {
   const signature = 'AbCdEf+/skabcdefghijklmnop+/keyabcdefghijklmnop/AbCdEf==';
   assert.equal(redactTokenShapes(signature), signature);
@@ -133,6 +162,11 @@ test('streaming header detection agrees with text redaction across long source p
     `return { ${' '.repeat(200)}token: match[1], rest };`,
     `${' '.repeat(200)}Token: actual-secret`,
     'return { token: match[1], rest };\nToken: actual-secret',
+    // A worker reading a TypeScript file sees the parameter, not a redaction.
+    'function f(\n  value: string,\n  token: InlineToken | null\n): void {}',
+    '  token: string,\n  password: hunter2\n  secret: Buffer;',
+    `  token: ${'A'.repeat(300)}\nnext`,
+    '  token: match[1],',
   ]) {
     let output = '';
     const projector = new RedactionProjector((span) => {

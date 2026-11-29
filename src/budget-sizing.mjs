@@ -77,6 +77,14 @@ export function autoTurnCeiling({ maxUsd, turnUsdEstimate } = {}) {
   if (!(Number.isFinite(maxUsd) && maxUsd > 0) || !(Number.isFinite(turnUsdEstimate) && turnUsdEstimate > 0)) return AUTO_TURNS_MAX;
   return Math.min(AUTO_TURNS_HEADROOM_MAX, Math.max(AUTO_TURNS_MAX, Math.floor(maxUsd / turnUsdEstimate)));
 }
+/**
+ * A typical USD per turn on a route with no static estimate (GPT Terra/Sol,
+ * Sonnet/Opus), used only to warn at start, never to size a cap. Field data:
+ * large Sonnet write jobs ran about $0.02 per turn ($1.72 over 80 turns).
+ */
+export const TYPICAL_TURN_USD = 0.05;
+/** maxUsd covering this many times the cap at TYPICAL_TURN_USD is "wide headroom". */
+export const WIDE_HEADROOM_FACTOR = 2;
 /** Observed spend is trusted for sizing only after this many turns. */
 export const OBSERVED_TURN_MIN_TURNS = 20;
 /** Safety margin over the observed average USD per turn. */
@@ -94,6 +102,15 @@ export function observedTurnUsd({ costUsd, turns, turnUsdEstimate } = {}) {
   if (!(Number.isFinite(turnUsdEstimate) && turnUsdEstimate > 0)) return undefined;
   if (!Number.isSafeInteger(turns) || turns < OBSERVED_TURN_MIN_TURNS || !(Number.isFinite(costUsd) && costUsd > 0)) return turnUsdEstimate;
   return Math.min(turnUsdEstimate, Math.max(OBSERVED_TURN_USD_FLOOR, (OBSERVED_TURN_USD_MARGIN * costUsd) / turns));
+}
+/**
+ * The USD per turn for a route with no static estimate: twice the observed
+ * average (never below OBSERVED_TURN_USD_FLOOR), and only once at least
+ * OBSERVED_TURN_MIN_TURNS paid turns ran. Undefined before that.
+ */
+export function observedOnlyTurnUsd({ costUsd, turns } = {}) {
+  if (!Number.isSafeInteger(turns) || turns < OBSERVED_TURN_MIN_TURNS || !(Number.isFinite(costUsd) && costUsd > 0)) return undefined;
+  return Math.max(OBSERVED_TURN_USD_FLOOR, (OBSERVED_TURN_USD_MARGIN * costUsd) / turns);
 }
 /** The turn multiplier for one execution route (1 unless it is the DeepSeek Flash route). */
 export function routeTurnMultiplier(route) {
@@ -394,6 +411,20 @@ export function resolveTurnBudget({
       );
     }
   }
+  // A route with no per-turn estimate (GPT, Claude) is capped by turns alone.
+  // When maxUsd would pay for far more turns than the cap at a typical rate,
+  // say so: the turn cap, not the budget, is then what stops the job.
+  const typicalTurns = Number.isFinite(maxUsd) && maxUsd > 0 ? Math.floor(maxUsd / TYPICAL_TURN_USD) : 0;
+  if (
+    mode === 'auto' &&
+    !given &&
+    !(Number.isFinite(turnUsdEstimate) && turnUsdEstimate > 0) &&
+    maxTurns < AUTO_TURNS_MAX &&
+    typicalTurns >= WIDE_HEADROOM_FACTOR * maxTurns
+  )
+    warnings.push(
+      `the default turn cap ${maxTurns} is likely to stop this job before budget.maxUsd ${maxUsd} does: at a typical ~$${TYPICAL_TURN_USD} per turn maxUsd covers about ${typicalTurns} turns, and large write jobs often need more than the file-size recommendation. Near the cap, with under half of maxUsd spent and in-scope edits, the server extends it once by up to half (sized by the job's observed spend); for a large package pass budget.maxTurns with budget.turnPolicy:"auto" as a floor.`,
+    );
   if (mode === 'auto' && maxTurns > AUTO_TURNS_MAX && maxTurns > base)
     warnings.unshift(
       `turn cap raised past the automatic ceiling ${AUTO_TURNS_MAX} to ${maxTurns}: budget.maxUsd ${maxUsd} covers about ${Math.floor(maxUsd / turnUsdEstimate)} turns at ~$${turnUsdEstimate} each on this route; maxUsd remains the ceiling.`,
@@ -465,8 +496,9 @@ export function noEditSteerTurn(maxTurns) {
 }
 /**
  * One bounded automatic turn extension for an automatically sized cap that is
- * about to stop a job with most of its USD budget unspent. Only a route with a
- * per-turn USD estimate (DeepSeek Flash) qualifies, never a caller-fixed cap,
+ * about to stop a job with most of its USD budget unspent. A route with a
+ * per-turn USD estimate (DeepSeek Flash) is sized by it; any other route only
+ * by its observed spend once enough turns ran. Never a caller-fixed cap,
  * never past maxUsd, and never above the automatic ceilings. Undefined when any
  * condition fails. The caller grants it at most once per round.
  */
@@ -474,16 +506,26 @@ export function autoExtendedTurns(sizing, { currentMaxTurns, costUsd, maxUsd, tu
   const stored = safeBudgetSizing(sizing);
   if (!stored || stored.turnPolicy !== 'auto' || !Number.isSafeInteger(currentMaxTurns)) return undefined;
   if ((stored.initialTurnsSource ?? stored.turnsSource) === 'caller') return undefined;
-  if (!(Number.isFinite(turnUsdEstimate) && turnUsdEstimate > 0) || !(Number.isFinite(maxUsd) && maxUsd > 0)) return undefined;
+  if (!(Number.isFinite(maxUsd) && maxUsd > 0)) return undefined;
   if (!Number.isFinite(costUsd) || costUsd < 0 || costUsd >= maxUsd * AUTO_EXTEND_MAX_SPENT_FRACTION) return undefined;
+  const estimated = Number.isFinite(turnUsdEstimate) && turnUsdEstimate > 0;
   // Sized by what this job's turns have actually cost once enough have run, so
-  // a cheap round is not stranded by a static estimate that equals its cap.
-  const turnUsd = observedTurnUsd({ costUsd, turns: turnsUsed, turnUsdEstimate });
-  const room = autoTurnCeiling({ maxUsd, turnUsdEstimate: turnUsd }) - currentMaxTurns;
+  // a cheap round is not stranded by a static estimate that equals its cap. A
+  // route with no static estimate (GPT, Claude) is sized by the observed
+  // average alone, and only once enough paid turns have run. Field evidence:
+  // three of five large Sonnet write jobs stopped on the default 80-turn cap
+  // with most of maxUsd unspent (one at 80/80 with $1.72 of $8).
+  const turnUsd = estimated
+    ? observedTurnUsd({ costUsd, turns: turnsUsed, turnUsdEstimate })
+    : observedOnlyTurnUsd({ costUsd, turns: turnsUsed });
+  if (turnUsd === undefined) return undefined;
+  // Without a static estimate the automatic ceiling (AUTO_TURNS_MAX) stands.
+  const room = autoTurnCeiling({ maxUsd, turnUsdEstimate: estimated ? turnUsd : undefined }) - currentMaxTurns;
   const affordable = Math.floor((maxUsd - costUsd) / turnUsd);
   const extraTurns = Math.min(Math.floor(currentMaxTurns * AUTO_EXTEND_CAP_FRACTION), affordable, room, MAX_SAFE_TURNS - currentMaxTurns);
   if (!(extraTurns >= 1)) return undefined;
   const maxTurns = currentMaxTurns + extraTurns;
+  const observedBasis = !estimated || turnUsd < turnUsdEstimate;
   const budgetSizing = safeBudgetSizing({
     ...stored,
     maxTurns,
@@ -494,10 +536,10 @@ export function autoExtendedTurns(sizing, { currentMaxTurns, costUsd, maxUsd, tu
       toMaxTurns: maxTurns,
       spentUsd: Math.round(costUsd * 1e6) / 1e6,
       maxUsd,
-      ...(turnUsd < turnUsdEstimate ? { turnUsd: Math.round(turnUsd * 1e6) / 1e6 } : {}),
+      ...(observedBasis ? { turnUsd: Math.round(turnUsd * 1e6) / 1e6 } : {}),
     },
     warnings: [
-      `turn cap auto-extended once by ${extraTurns} (${currentMaxTurns} -> ${maxTurns}) near the cap with $${costUsd.toFixed(2)} of $${maxUsd.toFixed(2)} spent${turnUsd < turnUsdEstimate ? ` (sized at ~$${turnUsd.toFixed(4)} per turn, twice the observed average)` : ''}; the worker was told to wrap up and call finish. maxUsd stays the ceiling.`,
+      `turn cap auto-extended once by ${extraTurns} (${currentMaxTurns} -> ${maxTurns}) near the cap with $${costUsd.toFixed(2)} of $${maxUsd.toFixed(2)} spent${observedBasis ? ` (sized at ~$${turnUsd.toFixed(4)} per turn, twice the observed average)` : ''}; the worker was told to wrap up and call finish. maxUsd stays the ceiling.`,
     ],
   });
   return budgetSizing ? { maxTurns, extraTurns, budgetSizing } : undefined;

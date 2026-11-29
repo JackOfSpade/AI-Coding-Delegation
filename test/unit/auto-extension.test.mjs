@@ -8,6 +8,7 @@ import {
   noEditSteerTurn,
   OBSERVED_TURN_MIN_TURNS,
   OBSERVED_TURN_USD_FLOOR,
+  observedOnlyTurnUsd,
   observedTurnUsd,
   safeBudgetSizing,
 } from '../../src/budget-sizing.mjs';
@@ -75,10 +76,36 @@ test('the field case (200/200 Flash turns, $0.20 of $2.00) is no longer stranded
   assert.equal(tight.extraTurns, 16);
 });
 
+test('the field case (Sonnet UI job, 79/80 turns, $1.72 of $8) is extended by half the cap, sized by its observed spend', () => {
+  const sonnet = { currentMaxTurns: 80, costUsd: 1.72, maxUsd: 8, turnsUsed: 79 };
+  const out = autoExtendedTurns(sizing({ maxTurns: 80, turnsSource: 'default', initialTurnsSource: 'default' }), sonnet);
+  assert.equal(out.extraTurns, 40);
+  assert.equal(out.maxTurns, 120);
+  // Twice the observed $0.0218 average.
+  assert.equal(out.budgetSizing.autoExtended.turnUsd, 0.043544);
+  assert.match(out.budgetSizing.warnings[0], /auto-extended once by 40 \(80 -> 120\)[^;]*twice the observed average/);
+  // The USD the remaining budget covers at that rate still bounds it: $0.40 left covers 9 turns.
+  const tight = autoExtendedTurns(sizing({ maxTurns: 80 }), { ...sonnet, maxUsd: 3.5, costUsd: 1.72 });
+  assert.equal(tight.extraTurns, Math.floor((3.5 - 1.72) / observedOnlyTurnUsd({ costUsd: 1.72, turns: 79 })));
+  // With no static estimate the automatic ceiling (200) is never passed.
+  const ceiling = autoExtendedTurns(sizing({ maxTurns: 180 }), { currentMaxTurns: 180, costUsd: 1, maxUsd: 100, turnsUsed: 179 });
+  assert.equal(ceiling.maxTurns, AUTO_TURNS_MAX);
+  // Too few observed turns, or nothing billed yet: nothing to size by.
+  assert.equal(autoExtendedTurns(sizing({ maxTurns: 80 }), { ...sonnet, turnsUsed: OBSERVED_TURN_MIN_TURNS - 1 }), undefined);
+  assert.equal(autoExtendedTurns(sizing({ maxTurns: 80 }), { ...sonnet, costUsd: 0 }), undefined);
+  // Half of maxUsd spent: no extension on this route either.
+  assert.equal(autoExtendedTurns(sizing({ maxTurns: 80 }), { ...sonnet, costUsd: 4 }), undefined);
+  assert.equal(observedOnlyTurnUsd({ costUsd: 0.000001, turns: 500 }), OBSERVED_TURN_USD_FLOOR);
+});
+
 test('no extension for a caller-fixed cap, a non-Flash route, a mostly spent budget, or a bad record', () => {
   assert.equal(autoExtendedTurns(sizing({ turnPolicy: 'fixed', turnsSource: 'caller', initialTurnsSource: 'caller' }), room), undefined);
   assert.equal(autoExtendedTurns(sizing({ turnsSource: 'caller', initialTurnsSource: 'caller' }), room), undefined);
-  assert.equal(autoExtendedTurns(sizing(), { ...room, turnUsdEstimate: undefined }), undefined, 'only a route with a per-turn estimate');
+  assert.equal(
+    autoExtendedTurns(sizing(), { ...room, turnUsdEstimate: undefined }),
+    undefined,
+    'a route without a per-turn estimate needs observed turns',
+  );
   assert.equal(autoExtendedTurns(sizing(), { ...room, costUsd: 1.5 }), undefined, 'half of maxUsd spent');
   assert.ok(autoExtendedTurns(sizing(), { ...room, costUsd: 1.49 }));
   assert.equal(autoExtendedTurns(sizing(), { ...room, maxUsd: undefined }), undefined);

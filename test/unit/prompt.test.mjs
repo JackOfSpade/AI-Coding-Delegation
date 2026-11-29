@@ -12,6 +12,7 @@ import {
   WORKER_REPORT_ELISION_RULE,
   WORKER_SCRATCH_CLEANUP_RULE,
   WORKER_TEST_QUALITY_RULE,
+  WORKER_COMPLETION_ORDER_RULE,
   WORKER_VERIFIER_INTERPRETER_RULE,
   annotateRelevantPaths,
   buildSystemPrompt,
@@ -104,6 +105,25 @@ test('every worker prompt carries the falsifiable-assertions rule exactly once, 
     const lines = prompt.split('\n');
     assert.equal(lines.filter((line) => line === WORKER_TEST_QUALITY_RULE).length, 1);
   }
+});
+test('a write worker is told to finish tests before polish and to call finish when only verification remains', async () => {
+  assert.match(
+    WORKER_COMPLETION_ORDER_RULE,
+    /first the required behavior, then the tests the task asks for, and only then optional polish/,
+  );
+  assert.match(WORKER_COMPLETION_ORDER_RULE, /Never polish while required tests are still unwritten/);
+  assert.match(WORKER_COMPLETION_ORDER_RULE, /When only verification remains[^.]*call finish/);
+  for (const options of [
+    { ownedPaths: ['src/**'] },
+    { ownedPaths: ['src/**'], remainingTurns: 12 },
+    { ownedPaths: ['src/**'], allowCommand: false },
+    { ownedPaths: ['src/**'], serverVerifierConfigured: true },
+  ]) {
+    const lines = (await buildSystemPrompt(options)).split('\n');
+    assert.equal(lines.filter((line) => line === WORKER_COMPLETION_ORDER_RULE).length, 1, JSON.stringify(options));
+  }
+  // A report worker writes nothing, so the rule is not given.
+  assert.doesNotMatch(await buildSystemPrompt({ mode: 'report' }), /Order of work:/);
 });
 test('every worker prompt preserves existing assertion intent and sends conflicts to finish.concerns', async () => {
   for (const options of [

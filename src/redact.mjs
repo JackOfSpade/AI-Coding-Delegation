@@ -78,6 +78,35 @@ export function stripTerminalControls(value) {
   return output;
 }
 
+// A bare `token:`/`secret:`/`password:` line whose value is plainly source
+// code, not a credential: a TypeScript type annotation (`  token: string,`,
+// `  token: InlineToken | null`, `  token: {`), a member/call/index
+// expression (`  token: match[1],`, `  token: process.env.TOKEN,`), or an
+// object shorthand repeating the name (`  token: token,`). Field evidence: a
+// worker's write_file of `  token: <type>` on its own line was persisted as
+// `token: [REDACTED]`, which changed native Anthropic tool_use input and made
+// the job's transcript unreplayable, so its continuation was BLOCKED; the same
+// rule also showed the worker `token: [REDACTED]` when it read such a file.
+// Type names allow letters only (no digits), so a real secret value, which
+// nearly always has digits or symbols, still redacts. Known literal secrets
+// and token shapes are removed independently of this rule.
+const TS_ATOM = String.raw`(?:string|number|boolean|bigint|symbol|object|unknown|any|never|void|null|undefined|true|false|[A-Z][A-Za-z]*(?:\.[A-Z][A-Za-z]*)*)(?:<[A-Za-z][A-Za-z.,|& \[\]]*>)?(?:\[\])*`;
+const TS_TYPE_VALUE = new RegExp(String.raw`^${TS_ATOM}(?:\s*[|&]\s*${TS_ATOM})*\s*[,;)]?$`);
+const CODE_ACCESS_VALUE = /^[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*|\[[^\]\r\n]*\]|\([^)\r\n]*\))+\s*[,;]?$/;
+const CODE_VALUE_MAX = 160;
+const BARE_HEADER_NAME = /^[ \t]*(token|secret|password)[ \t]*$/i;
+export function codeShapedHeaderValue(name, value) {
+  const text = String(value).trim();
+  if (!text || text.length > CODE_VALUE_MAX || /[\r\n]/.test(text)) return false;
+  return (
+    text === '{' ||
+    TS_TYPE_VALUE.test(text) ||
+    CODE_ACCESS_VALUE.test(text) ||
+    new RegExp(`^${String(name).toLowerCase()}\\s*[,;]?$`, 'i').test(text)
+  );
+}
+const bareHeaderName = (text) => BARE_HEADER_NAME.exec(text)?.[1];
+
 const sensitiveAssignment = (identifier) => {
   const tail = identifier.slice(-64);
   return EXACT_ASSIGNMENT.test(identifier) || ASSIGNMENT_SUFFIX.test(tail);
@@ -162,8 +191,12 @@ export class RedactionProjector {
       return;
     }
     if (char === ':' && (this.#sensitiveHeaderPending || sensitiveHeader(this.#headerTail, this.#headerPrefixBlank))) {
+      // A bare token/secret/password line keeps its (bounded) value so a
+      // code-shaped one can be emitted unchanged at the line end, exactly as
+      // redactText decides.
+      const bare = this.#headerPrefixBlank ? bareHeaderName(this.#headerTail) : undefined;
       this.#mode = 'redaction';
-      this.#redaction = { start, end, text: ': [REDACTED]', kind: 'header' };
+      this.#redaction = { start, end, text: ': [REDACTED]', kind: 'header', ...(bare ? { bare, value: '' } : {}) };
       this.#identifier = '';
       this.#previousWord = false;
       this.#headerTail = '';
@@ -189,7 +222,9 @@ export class RedactionProjector {
 
   #finishRedaction(end) {
     const value = this.#redaction;
-    this.#span(value.start, end, value.text, true);
+    if (value.bare && typeof value.value === 'string' && codeShapedHeaderValue(value.bare, value.value))
+      this.#span(value.start, end, `:${value.value}`);
+    else this.#span(value.start, end, value.text, true);
     this.#redaction = undefined;
     this.#mode = 'normal';
     this.#identifier = '';
@@ -208,7 +243,14 @@ export class RedactionProjector {
         // Keep delimiters visible, but never any part of their value.
         this.#finishRedaction(start);
         this.#normal(token);
-      } else this.#redaction.end = end;
+      } else {
+        this.#redaction.end = end;
+        if (typeof this.#redaction.value === 'string') {
+          this.#redaction.value += char;
+          // Too long to be a code value: redact it whole, without holding it.
+          if (this.#redaction.value.length > CODE_VALUE_MAX + 64) delete this.#redaction.value;
+        }
+      }
       return;
     }
     if (this.#mode === 'assignment') {
@@ -372,7 +414,12 @@ export function redactText(value, secrets = []) {
   return text
     .replace(BEARER, '$1 [REDACTED]')
     .replace(ASSIGNMENT, '$1=[REDACTED]')
-    .replace(SENSITIVE_HEADER, (value) => value.replace(/:\s*[\s\S]*/, ': [REDACTED]'));
+    .replace(SENSITIVE_HEADER, (value) => {
+      const colon = value.indexOf(':');
+      const name = bareHeaderName(value.slice(0, colon));
+      if (name && codeShapedHeaderValue(name, value.slice(colon + 1))) return value;
+      return value.replace(/:\s*[\s\S]*/, ': [REDACTED]');
+    });
 }
 
 /** One-line client error text: remove terminal formatting before recognizing credentials. */

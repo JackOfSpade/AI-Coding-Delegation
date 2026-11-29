@@ -1042,6 +1042,61 @@ test('base64 thinking signatures and source placeholders survive sealed storage 
   }
 });
 
+test('a TypeScript parameter named token on its own line stays byte-for-byte, so the Anthropic transcript remains replayable', async () => {
+  // Field case (study-app): `  token: <type>` in a write_file was stored as
+  // `token: [REDACTED]`, which marked the job unreplayable and BLOCKED its continuation.
+  const gitDir = tempDir();
+  try {
+    const store = new JobStore({ gitDir }).configureIntegrity({ requiredFor: () => true, keyForId: () => 'key' });
+    const source = [
+      'export function applyCursor(',
+      '  value: string,',
+      '  start: number,',
+      '  token: InlineToken | null',
+      '): { value: string; cursor: number } {',
+      '  const out = {',
+      '    token: match[1],',
+      '    password: string;',
+      '  };',
+      '}',
+    ].join('\n');
+    const job = await store.create({ task: 'x', ownedPaths: ['src/**'] });
+    const input = JSON.stringify({ path: 'src/editor.ts', content: source });
+    const messages = [
+      {
+        role: 'assistant',
+        content: '',
+        tool_calls: [{ id: 'write', type: 'function', function: { name: 'write_file', arguments: input } }],
+        anthropic_content: [
+          { type: 'thinking', thinking: 'The helper takes\n  token: string\nas its last parameter.', signature: 'AbCd==' },
+          { type: 'tool_use', id: 'write', name: 'write_file', input },
+        ],
+      },
+      { role: 'tool', tool_call_id: 'write', content: 'WROTE: src/editor.ts' },
+    ];
+    await store.messagesBatch(job.id, messages);
+    assert.deepEqual(await store.readMessages(job.id), messages);
+    assert.equal((await store.get(job.id)).transcriptReplayable, true);
+    // A real credential on such a line still redacts and still blocks replay.
+    const leaked = await store.create({ task: 'x', ownedPaths: ['src/**'] });
+    const secretInput = JSON.stringify({ path: 'config.yml', content: 'service:\n  token: 9f8e7d6c5b4a-live\n' });
+    await store.messagesBatch(leaked.id, [
+      {
+        role: 'assistant',
+        content: '',
+        tool_calls: [{ id: 'w', type: 'function', function: { name: 'write_file', arguments: secretInput } }],
+        anthropic_content: [{ type: 'tool_use', id: 'w', name: 'write_file', input: secretInput }],
+      },
+      { role: 'tool', tool_call_id: 'w', content: 'WROTE: config.yml' },
+    ]);
+    const stored = await store.readMessages(leaked.id);
+    assert.doesNotMatch(JSON.stringify(stored), /9f8e7d6c5b4a-live/);
+    assert.equal((await store.get(leaked.id)).transcriptReplayable, false);
+  } finally {
+    cleanup(gitDir);
+  }
+});
+
 test('credential redaction preserves valid JSON and matching native/portable tool input while blocking replay', async () => {
   const gitDir = tempDir();
   const secret = 'known-literal-credential';

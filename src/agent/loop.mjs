@@ -270,6 +270,12 @@ const implementationCheckpoint = (remainingTurns) => {
   const prefix = `Implementation checkpoint: ${remainingTurns} model turn${remainingTurns === 1 ? '' : 's'} remain.`;
   return `${prefix} The next response must make an allowed tool call. If necessary information remains unread, read or list it now; otherwise make a mutation immediately. Put source only in write_file.content. To avoid output caps, write one file per response when multiple files are material, and build any file larger than about 6 KB in parts with write_file append. Finish when complete.`;
 };
+/** The least turn cap that gets a turn-cap notice. */
+export const TURN_CAP_NOTICE_MIN_CAP = 20;
+/** Turns before the cap at which the notice is given: 10% of the cap, 3 to 10. */
+export const turnCapNoticeTurns = (maxTurns) => Math.min(10, Math.max(3, Math.ceil(maxTurns * 0.1)));
+export const turnCapNotice = (turnsLeft) =>
+  `Turn notice: ${turnsLeft} model turn${turnsLeft === 1 ? '' : 's'} remain in this job's turn cap. Your edits are retained. Write any tests the task still requires now, skip optional polish, and call finish as the only tool call as soon as only verification remains; name any check you could not run in finish.concerns.`;
 const verifierCompletionCheckpoint = (remainingTurns) => {
   const prefix = `Completion checkpoint: ${remainingTurns} model turn${remainingTurns === 1 ? '' : 's'} remain.`;
   return `${prefix} A focused server verifier will run after finish. Do not continue exploring or rerun the verifier. If the required in-scope changes are complete, call finish now as the sole tool call. Use another tool only for an essential remaining edit or diagnosis.`;
@@ -662,6 +668,7 @@ export class AgentLoop {
     let budgetRecordedUsage = this.meter.usage;
     let budgetOutlookLevel = 'ok';
     let budgetNoticeUsed = false;
+    let turnCapNoticeUsed = false;
     // The durable lifecycle state—not a human-language transcript marker—is
     // the authority for the one post-write implementation continuation. In
     // particular, a user task equal to the reminder remains an ordinary task.
@@ -1931,6 +1938,24 @@ export class AgentLoop {
           // This is only activated for a finite priced write job.  Unlimited
           // callers retain the normal complete schema on every turn.
           if (this.maxUsd !== Infinity) implementationFocusPending = true;
+        }
+        // One turn-cap notice for a write worker with edits to protect, a few
+        // turns before its cap: finish required tests, skip polish, and call
+        // finish once only verification remains. Field evidence: a
+        // continuation ran out of turns while only tests remained.
+        const turnsLeft = this.maxTurns - turn;
+        if (
+          writeCapable &&
+          directWriteSucceeded &&
+          !turnCapNoticeUsed &&
+          this.maxTurns >= TURN_CAP_NOTICE_MIN_CAP &&
+          turnsLeft > 0 &&
+          turnsLeft <= turnCapNoticeTurns(this.maxTurns)
+        ) {
+          turnCapNoticeUsed = true;
+          this.context.add({ role: 'user', content: turnCapNotice(turnsLeft) });
+          await this.context.flush();
+          await this.progress?.({ turn, action: 'turn_cap_notice' });
         }
       }
       return outcome('BUDGET', this.maxTurns, { error: 'Maximum turns reached', budgetCap: 'turns' });
