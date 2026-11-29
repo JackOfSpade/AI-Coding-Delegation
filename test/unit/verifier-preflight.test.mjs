@@ -1294,3 +1294,73 @@ test('other skip expressions do not demote: those tests run in the verifier', (t
     assert.equal(result.advisory, undefined, options);
   }
 });
+
+test('vite build without a loader flag warns about the read-only node_modules/.vite-temp write', (t) => {
+  const { root, write } = fixture(t);
+  write('package.json', JSON.stringify({ scripts: { 'build:apps': 'tsc -b && vite build --mode production' } }));
+  for (const command of ['vite build', 'npx vite build --mode production', 'npm run build:apps']) {
+    const result = preflightVerifier({ repoPath: root, testCommand: command });
+    assert.deepEqual(result.warnings, [{ code: 'vite-config-loader', path: 'testCommand' }], command);
+    assert.equal(result.status, 'warning', command);
+    const lines = verifierPreflightLines(result);
+    assert.ok(
+      lines.some((line) =>
+        line.startsWith(
+          "verifier warning: testCommand: vite build bundles the config into node_modules/.vite-temp by default, and the job's node_modules is linked read-only, so the verifier fails with EPERM (VERIFY_ENV_FAILED); add --configLoader runner",
+        ),
+      ),
+      command,
+    );
+  }
+});
+
+test('vite build with a safe loader, vitest and vite preview never warn about the config loader', (t) => {
+  const { root } = fixture(t);
+  for (const command of ['vite build --configLoader runner', 'vite build --configLoader=native', 'vitest run', 'vite preview']) {
+    const result = preflightVerifier({ repoPath: root, testCommand: command });
+    assert.equal(
+      result.warnings.some((warning) => warning.code === 'vite-config-loader'),
+      false,
+      command,
+    );
+  }
+});
+
+test('a blocking custom runner says baseline-diff cannot parse it and names a narrower alternative', (t) => {
+  const { root } = runnerFixture(t);
+  const result = preflightVerifier({ repoPath: root, testCommand: RUNNER, writeScope: ['src/**'] });
+  assert.equal(result.status, 'blocking');
+  assert.equal(result.customRunner, 'scripts/test-runner.js');
+  const message = verifierBlockingMessage(result);
+  assert.match(
+    message,
+    /verifier preflight: scripts\/test-runner\.js is a custom runner; baseline-diff can compare only node:test\/TAP\/jest\/vitest\/pytest\/go\/cargo output, so verifierMode "baseline-diff" is not an alternative here;/,
+  );
+  const alternatives = [
+    /start with the verifier suggestion above/,
+    /run only the suites it was given/,
+    /omit testCommand \(the job ends DONE_UNVERIFIED\)/,
+  ].filter((pattern) => pattern.test(message));
+  assert.equal(alternatives.length, 1, message);
+  assert.equal(compactVerifierPreflight(result).customRunner, 'scripts/test-runner.js');
+});
+
+test('node --test is not a custom runner and its refusal keeps the baseline-diff advice', (t) => {
+  const { root, write } = fixture(t);
+  write('test/a.test.js', "import { mkdtempSync } from 'node:fs';\nmkdtempSync('/tmp/x-');");
+  const result = preflightVerifier({ repoPath: root, testCommand: 'node --test test/a.test.js', writeScope: ['src/**'] });
+  assert.equal(result.status, 'blocking');
+  assert.equal(result.customRunner, undefined);
+  assert.equal(compactVerifierPreflight(result).customRunner, undefined);
+  const message = verifierBlockingMessage(result);
+  assert.equal(message.includes('is a custom runner'), false);
+  assert.equal(message.includes('baseline-diff can compare only'), false);
+});
+
+test('a script that is itself a test file is not reported as a custom runner', (t) => {
+  const { root, write } = fixture(t);
+  write('test/a.test.js', "import { mkdtempSync } from 'node:fs';\nmkdtempSync('/tmp/x-');");
+  const result = preflightVerifier({ repoPath: root, testCommand: 'node test/a.test.js', writeScope: ['src/**'] });
+  assert.equal(result.status, 'blocking');
+  assert.equal(result.customRunner, undefined);
+});

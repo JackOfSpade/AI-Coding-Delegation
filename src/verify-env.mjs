@@ -53,6 +53,11 @@ export const SYSTEM_TEMP_PATH = /^(?:\/private)?\/(?:tmp|var\/folders)(?:\/|$)/;
 // The verifier's own per-run TMPDIR lives under the system temp root; a denial
 // on a file a test made inside it is not a hard-coded system-temp path.
 const OWN_TEMP = /\/offload-sandbox-[A-Za-z0-9]+(?:\/|$)/;
+// Vite's default ("bundle") config loader writes a timestamped config into
+// node_modules/.vite-temp; in Offload node_modules is linked read-only, so the
+// write is denied (EPERM) before any test runs.
+export const VITE_CONFIG_LOADER_FIX = '--configLoader runner';
+const VITE_TEMP_CONFIG = /(?:^|[\\/])node_modules[\\/]\.vite-temp(?:[\\/]|$)/;
 const PERMISSION = /(?:\bEACCES\b|\bEPERM\b|permission denied|operation not permitted)[^\n]*/i;
 // Test tools write throwaway caches next to the code (pytest's `.pytest_cache`,
 // bytecode, type-checker caches). The worktree outside ownedPaths is read-only,
@@ -262,6 +267,13 @@ export function classifyVerifierEnvironment(verify, { workspacePath, writeScope 
         break search;
       }
     }
+    // Vite's temp config is the actionable denial, even if an unrelated
+    // permission line printed first: name the exact loader flag that avoids it.
+    if (!ownedByWorker && VITE_TEMP_CONFIG.test(path))
+      return {
+        kind: 'permission-denied',
+        detail: `Vite's default config loader wrote ${clip(path)}, but node_modules is linked read-only in the verifier; add ${VITE_CONFIG_LOADER_FIX} (Vite 6.1+) to the vite build command in testCommand or its package script, or verify with offload_apply applyThenVerify + applyThenVerifyIn "scratch"`,
+      };
     // A denial on a path the worker was allowed to write is a code/test
     // problem; a denial anywhere else is the sandbox doing its job against a
     // command that wants more than the package may grant.

@@ -846,6 +846,8 @@ function scanVerifier({ repoPath, testCommand, denyRead = [], writeScope, ownedP
     }
   };
   const commands = new Set();
+  // The first node/python script segment that is not a baseline-diff-parseable runner.
+  let customRunner;
   // Files the command itself names (not their imports): what a run's duration
   // is weighed against.
   const named = new Set();
@@ -869,6 +871,17 @@ function scanVerifier({ repoPath, testCommand, denyRead = [], writeScope, ownedP
       const matched = words.map(() => new Set());
       if (depth === 0) words0.push({ words, spans: parsed.spans[segment], matched, script });
       const scriptAt = interpreterScriptIndex(words);
+      const runner = segmentRunner(words);
+      // A script that is itself a test file (`node test/a.test.js`) prints node:test output, not a custom format.
+      if (
+        !customRunner &&
+        scriptAt >= 0 &&
+        !runner &&
+        /[./]/.test(words[scriptAt]) &&
+        !TEST_FILE_NAME.test(posix.basename(words[scriptAt]))
+      )
+        customRunner = posix.normalize(words[scriptAt]);
+      if (viteBuild(words) && !['runner', 'native'].includes(configLoaderMode(words))) warn('vite-config-loader', 'testCommand');
       if (scriptAt >= 0) {
         const operands = words
           .slice(scriptAt + 1)
@@ -1206,6 +1219,7 @@ function scanVerifier({ repoPath, testCommand, denyRead = [], writeScope, ownedP
     ...(missingArguments.length ? { missingArguments: missingArguments.slice(0, MAX_FINDINGS) } : {}),
     ...(mustRunBlockers ? { mustRunBlockers } : {}),
     ...(testNameExclusion ? { testNameExclusion } : {}),
+    ...(customRunner ? { customRunner } : {}),
     ...(advisory.length ? { advisory: advisory.slice(0, MAX_FINDINGS), advisoryCount: advisory.length } : {}),
     ...(scopes.length
       ? {
@@ -1234,6 +1248,7 @@ export function preflightVerifier({ repoPath, testCommand, denyRead = [], writeS
 
 const shellWord = (value) => (/^[\w./@+=:,%-]+$/.test(value) ? value : `'${value.replaceAll("'", `'\\''`)}'`);
 const GLOB = /[*?[]/;
+const TEST_FILE_NAME = /(?:[.-](?:test|spec)\.[cm]?[jt]sx?$|^test_.*\.py$|_test\.py$)/;
 // The runner a command segment invokes, from its leading words only.
 function segmentRunner(words) {
   const names = words.slice(0, 4).map((word) => posix.basename(word));
@@ -1241,8 +1256,28 @@ function segmentRunner(words) {
   if (at('pytest') >= 0 || at('py.test') >= 0 || (names.includes('-m') && words[names.indexOf('-m') + 1] === 'pytest')) return 'pytest';
   if (at('vitest') >= 0) return 'vitest';
   if (at('jest') >= 0) return 'jest';
+  // These emit text baseline-diff already parses.
+  if (at('go') >= 0 && words.slice(names.indexOf('go') + 1).includes('test')) return 'go';
+  if (at('cargo') >= 0 && words.slice(names.indexOf('cargo') + 1).includes('test')) return 'cargo';
+  if (at('tap') >= 0 || at('node-tap') >= 0) return 'tap';
   if (/^node(?:\d+)?$/.test(names[0] ?? '') && words.includes('--test')) return 'node-test';
   return undefined;
+}
+/** The mode a `--configLoader <mode>` / `--configLoader=<mode>` option selects. */
+function configLoaderMode(words) {
+  for (let index = 0; index < words.length; index++) {
+    if (words[index] === '--configLoader') return words[index + 1];
+    if (words[index].startsWith('--configLoader=')) return words[index].slice('--configLoader='.length);
+  }
+  return undefined;
+}
+/** Whether a segment runs `vite build` (not vitest, vite-node, `vite dev` or `vite preview`). */
+function viteBuild(words) {
+  for (let index = 0; index < words.length; index++) {
+    if (posix.basename(words[index]) !== 'vite') continue;
+    if (words.slice(index + 1).find((word) => !word.startsWith('-')) === 'build') return true;
+  }
+  return false;
 }
 const exclusion = {
   pytest: (file) => `--ignore=${shellWord(file)}`,
@@ -1572,7 +1607,11 @@ function mustRunAdvice(value, finding) {
   const skip = value?.testNameExclusion;
   if (!finding.testName || !skip || skip.testName !== finding.testName) return head;
   if (skip.command) return `${head}; skip only the failing test "${finding.testName}": \`${skip.command}\``;
-  return `${head}; no per-test filter for this runner: start with verifierMode "baseline-diff" (the start snapshot shares the failure, so it is tolerated), or plan to apply with offload_apply + applyThenVerifyTolerate [${JSON.stringify(finding.testName)}] / verifiedBy; acceptVerifierBlockers alone only pays for a run that will end VERIFY_ENV_FAILED`;
+  return `${head}; no per-test filter for this runner: ${
+    value?.customRunner
+      ? `verifierMode "baseline-diff" cannot parse a custom runner, so plan to apply with offload_apply + applyThenVerifyTolerate [${JSON.stringify(finding.testName)}] / verifiedBy`
+      : `start with verifierMode "baseline-diff" (the start snapshot shares the failure, so it is tolerated), or plan to apply with offload_apply + applyThenVerifyTolerate [${JSON.stringify(finding.testName)}] / verifiedBy`
+  }; acceptVerifierBlockers alone only pays for a run that will end VERIFY_ENV_FAILED`;
 }
 /** One line per blocking finding: file:line, the resolved target and the fix. */
 function verifierBlockingLines(value, { limit = MAX_FINDINGS } = {}) {
@@ -1654,6 +1693,17 @@ const narrowingLine = (value) =>
       ? `verifier suggestion: drop ${(value.drop ?? []).join(', ') || 'the files above'} from testCommand by hand (${value.narrowing})`
       : undefined;
 
+/** The narrowest alternative when a custom runner blocks and baseline-diff cannot parse it. */
+function customRunnerAlternative(value) {
+  if (value?.suggestedTestCommand)
+    return 'start with the verifier suggestion above (the narrowed testCommand), which drops the blocked suites';
+  const scopes = (Array.isArray(value?.scoped) ? value.scoped : []).filter((entry) => Array.isArray(entry?.files) && entry.files.length);
+  const scope = scopes.find((entry) => entry.runner === value.customRunner) ?? scopes[0];
+  if (scope)
+    return `run only the suites it was given (${scope.files.slice(0, 8).join(', ')}) with ${value.customRunner} and drop the blocked suites from testCommand`;
+  return `omit testCommand (the job ends DONE_UNVERIFIED) and, after review, verify with offload_apply applyThenVerify running the job's own suites directly (e.g. \`node --test <the job's test files>\`); applyThenVerifyIn "scratch" still denies /tmp`;
+}
+
 /** The refusal `offload_start` raises for blocking findings, before any job exists. */
 export function verifierBlockingMessage(value) {
   return (
@@ -1667,12 +1717,17 @@ export function verifierBlockingMessage(value) {
               value.testNameExclusion?.command
                 ? `; skip only the failing test: \`${value.testNameExclusion.command}\``
                 : value.testNameExclusion
-                  ? '; no per-test filter for this runner: start with verifierMode "baseline-diff", or apply with applyThenVerifyTolerate / verifiedBy'
+                  ? value.customRunner
+                    ? '; no per-test filter for this runner: apply with applyThenVerifyTolerate / verifiedBy (baseline-diff cannot parse a custom runner)'
+                    : '; no per-test filter for this runner: start with verifierMode "baseline-diff", or apply with applyThenVerifyTolerate / verifiedBy'
                   : ''
             }`,
           ]
         : []),
       narrowingLine(value),
+      value?.customRunner
+        ? `verifier preflight: ${value.customRunner} is a custom runner; baseline-diff can compare only node:test/TAP/jest/vitest/pytest/go/cargo output, so verifierMode "baseline-diff" is not an alternative here; ${customRunnerAlternative(value)}`
+        : undefined,
       value?.mustRunBlockers
         ? 'Fix the tests, or skip only the listed test name: the suites in ownedPaths must keep running, so dropping them from testCommand is not an option, and acceptVerifierBlockers alone only pays for a run that will end VERIFY_ENV_FAILED.'
         : 'Fix the tests, declare the listed extraWritable glob, drop the files from testCommand (and check them in the primary), or pass acceptVerifierBlockers: true to start anyway.',
@@ -1697,6 +1752,8 @@ export function verifierPreflightLines(value, { lean = false } = {}) {
       'test opens a TCP listener (server.listen / createServer); the verifier sandbox denies bind unless verifier.allowLoopback is enabled, and the EPERM can abort Node before any assertion runs; narrow testCommand to exclude these files and check them in the primary before spending',
     'process-inspection':
       'ps / process identity inspection may be denied even when exec is permitted; use an injectable identity probe or verify in the primary',
+    'vite-config-loader':
+      "vite build bundles the config into node_modules/.vite-temp by default, and the job's node_modules is linked read-only, so the verifier fails with EPERM (VERIFY_ENV_FAILED); add --configLoader runner (Vite 6.1+) to the vite build command or package script",
   };
   return [
     `verifier preflight: ${value.scannedFiles ?? 0} file(s) scanned; static advisory${value.limited ? ' (incomplete)' : ''}, not a sandbox test${value.blockersAccepted ? '; blocking findings accepted by the caller' : ''}`,
@@ -1721,7 +1778,11 @@ export function verifierPreflightLines(value, { lean = false } = {}) {
       ? [
           value.testNameExclusion.command
             ? `verifier exclusion: skip only "${value.testNameExclusion.testName}": \`${value.testNameExclusion.command}\` (static rewrite; review before use)`
-            : `verifier exclusion: no per-test filter for this runner to skip "${value.testNameExclusion.testName}"; start with verifierMode "baseline-diff" or plan to apply with applyThenVerifyTolerate [${JSON.stringify(value.testNameExclusion.testName)}] / verifiedBy`,
+            : `verifier exclusion: no per-test filter for this runner to skip "${value.testNameExclusion.testName}"; ${
+                value.customRunner
+                  ? 'baseline-diff cannot parse a custom runner, so plan to apply with applyThenVerifyTolerate'
+                  : 'start with verifierMode "baseline-diff" or plan to apply with applyThenVerifyTolerate'
+              } [${JSON.stringify(value.testNameExclusion.testName)}] / verifiedBy`,
         ]
       : []),
     ...value.warnings
@@ -1770,6 +1831,7 @@ export function compactVerifierPreflight(value) {
   ];
   return {
     ...(value.status ? { status: value.status } : {}),
+    ...(value.customRunner ? { customRunner: value.customRunner } : {}),
     scannedFiles: value.scannedFiles ?? 0,
     limited: value.limited === true,
     counts: {

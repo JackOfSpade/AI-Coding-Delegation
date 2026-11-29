@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync, realpathSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { classifyVerifierEnvironment, isVerifierEnvironmentKind } from '../../src/verify-env.mjs';
+import { classifyVerifierEnvironment, isVerifierEnvironmentKind, VITE_CONFIG_LOADER_FIX } from '../../src/verify-env.mjs';
 
 const failed = (stderr, extra = {}) => ({ verdict: 'FAIL', result: { code: 1, stdout: '', stderr, ...extra } });
 const scope = ['src/**', 'test/**'];
@@ -485,4 +485,39 @@ test('a denied loopback bind is a loopback-denied environment failure, aborted o
   // A real assertion failure with a logged denial is still a code failure; an unrelated abort is not a bind denial.
   assert.equal(classifyVerifierEnvironment(failed(`${denied}\nAssertionError [ERR_ASSERTION]: expected 1 to equal 2`)), null);
   assert.equal(classifyVerifierEnvironment(failed('Aborted: heap out of memory', { code: 134, signal: 'SIGABRT' })), null);
+});
+
+test('a denied Vite temp config names the loader fix even after an unrelated denial', () => {
+  const workspace = realpathSync(mkdtempSync(join(tmpdir(), 'offload-venv-vite-')));
+  try {
+    const options = { workspacePath: workspace, writeScope: scope };
+    const denied = `${workspace}/node_modules/.vite-temp/vite.config.js.timestamp-1-abc.mjs`;
+    const result = classifyVerifierEnvironment(
+      failed(
+        `Error: EPERM: operation not permitted, mkdir '/Users/me/project/node_modules/.cache'\nEPERM: operation not permitted, open '${denied}'`,
+      ),
+      options,
+    );
+    assert.equal(result?.kind, 'permission-denied');
+    assert.equal(VITE_CONFIG_LOADER_FIX.includes('--configLoader runner'), true);
+    assert.equal(result.detail.includes(VITE_CONFIG_LOADER_FIX), true);
+    assert.equal(result.detail.includes('node_modules/.vite-temp'), true);
+    // A path the worker may write is a code problem, not the read-only node_modules one.
+    assert.equal(
+      classifyVerifierEnvironment(failed(`EPERM: operation not permitted, open '${denied}'`), {
+        workspacePath: workspace,
+        writeScope: ['node_modules/**'],
+      }),
+      null,
+    );
+    // Any other node_modules denial keeps the generic permission detail.
+    const generic = classifyVerifierEnvironment(
+      failed(`EPERM: operation not permitted, open '${workspace}/node_modules/.cache/vite'`),
+      options,
+    );
+    assert.equal(generic?.kind, 'permission-denied');
+    assert.equal(generic.detail.includes(VITE_CONFIG_LOADER_FIX), false);
+  } finally {
+    rmSync(workspace, { recursive: true, force: true });
+  }
 });
