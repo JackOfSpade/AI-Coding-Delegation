@@ -264,6 +264,38 @@ export const STRICT_SKIP_ALLOWLIST = Object.freeze(
       'installer refuses a symlinked client config without reading, backing up, or replacing its target',
       'Windows symlink creation requires Developer Mode or elevation',
     ],
+    // Platform/capability skips approved after strict CI flagged them (macOS sandbox, Homebrew Node, python3, POSIX-only).
+    [
+      "MCP e2e: a worker's own run_command cannot stat the worktree .git pointer (only the verifier may)",
+      'requires a Homebrew Node on macOS',
+    ],
+    [
+      "MCP e2e: a worker's own run_command cannot stat the worktree .git pointer (only the verifier may)",
+      'requires an available macOS sandbox',
+    ],
+    ['macOS sandbox lets pytest collect past the .git pointer only with allowGitPointerMetadata', 'requires an available macOS sandbox'],
+    ['macOS sandbox lets pytest collect past the .git pointer only with allowGitPointerMetadata', 'requires python3 with pytest'],
+    [
+      'macOS verifier reproduces the host temp spelling so mkdtemp, mktemp and git work under $TMPDIR',
+      'requires an available macOS sandbox',
+    ],
+    [
+      'the real verifier sandbox lets a command stat the root node, so an ancestor walk can end at `/`; the worker profile does not, and both hide what lies below it',
+      'requires an available macOS sandbox',
+    ],
+    [
+      'the real sandbox returns a command result even when the command left a read-only directory in its TMPDIR',
+      'requires an available macOS sandbox',
+    ],
+    ['real sandbox-exec: loopback bind and connect work only when granted, and egress stays denied', ''],
+    ['JobStore.init succeeds under the worker sandbox profile, which withholds stat of the filesystem root', 'macOS sandbox-exec only'],
+    ['worker python probe against the real sandbox returns an allowed value', ''],
+    [
+      'MCP e2e: a write job with reviewPacket corrects a bad quote and offload_wait carries the passing check and the packet',
+      'the POSIX stdio end-to-end suite does not run on Windows',
+    ],
+    ['MCP e2e: a job that did not ask for a review packet reports none', 'the POSIX stdio end-to-end suite does not run on Windows'],
+    ['a per-run directory a command left read-only is still removed, and a symlink out of it is never followed', 'POSIX permissions'],
   ].map(([name, reason]) => Object.freeze({ name, reason })),
 );
 
