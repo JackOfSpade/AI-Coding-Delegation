@@ -1364,3 +1364,255 @@ test('a script that is itself a test file is not reported as a custom runner', (
   assert.equal(result.status, 'blocking');
   assert.equal(result.customRunner, undefined);
 });
+
+const PS_STORE = `import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
+const execFileAsync = promisify(execFile);
+async function darwinProcessStartIdentity(pid) {
+  return execFileAsync('/bin/ps', ['-o', 'lstart=', '-p', String(pid)]);
+}
+export async function processStartIdentity(pid) {
+  return darwinProcessStartIdentity(pid);
+}
+export async function acquireMutationLease(pid) {
+  return processStartIdentity(pid);
+}
+`;
+const psFixture = (write) => {
+  write('lib/store.mjs', PS_STORE);
+  write('lib/index.mjs', "export * from './store.mjs';\n");
+};
+const LEASE_IMPORT = "import test, { beforeEach } from 'node:test';\nimport { acquireMutationLease } from '../lib/index.mjs';\n";
+const SUITE_COMMAND = 'node --test test/lease.test.mjs';
+
+test('a suite whose every test reaches a ps probe through call levels and a barrel is blocking', (t) => {
+  const { root, write } = fixture(t);
+  psFixture(write);
+  write(
+    'test/lease.test.mjs',
+    `${LEASE_IMPORT}test('a', async () => {\n  await acquireMutationLease(1);\n});\ntest('b', async () => {\n  await acquireMutationLease(2);\n});\ntest('c', async () => {\n  await acquireMutationLease(3);\n});\n`,
+  );
+  const result = preflightVerifier({ repoPath: root, testCommand: SUITE_COMMAND });
+  assert.equal(result.status, 'blocking');
+  assert.deepEqual(result.blocking, [
+    { code: 'process-inspection-suite', path: 'test/lease.test.mjs', probe: 'lib/store.mjs', probeLine: 5, tests: 3 },
+  ]);
+  assert.ok(result.warnings.some((warning) => warning.code === 'process-inspection' && warning.path === 'lib/store.mjs'));
+  const view = compactVerifierPreflight(result).findings[0];
+  assert.equal(view.code, 'process-inspection-suite');
+  assert.equal(view.probe, 'lib/store.mjs');
+  assert.equal(view.probeLine, 5);
+  assert.equal(view.tests, 3);
+});
+
+test('a suite with a test that does not reach the ps probe keeps only the warning', (t) => {
+  const { root, write } = fixture(t);
+  psFixture(write);
+  write(
+    'test/lease.test.mjs',
+    `${LEASE_IMPORT}test('a', async () => {\n  await acquireMutationLease(1);\n});\ntest('b', () => {\n  assert.ok(true);\n});\n`,
+  );
+  const result = preflightVerifier({ repoPath: root, testCommand: SUITE_COMMAND });
+  assert.equal(result.status, 'warning');
+  assert.equal(result.blocking, undefined);
+  assert.deepEqual(
+    result.warnings.map(({ code, path }) => `${code}:${path}`),
+    ['child-process:lib/store.mjs', 'process-inspection:lib/store.mjs'],
+  );
+});
+
+test('a ps probe a beforeEach hook reaches blocks the suite whatever its tests do', (t) => {
+  const { root, write } = fixture(t);
+  psFixture(write);
+  write(
+    'test/lease.test.mjs',
+    `${LEASE_IMPORT}beforeEach(async () => {\n  await acquireMutationLease(1);\n});\ntest('a', () => {});\ntest('b', () => {});\n`,
+  );
+  const result = preflightVerifier({ repoPath: root, testCommand: SUITE_COMMAND });
+  assert.equal(result.status, 'blocking');
+  assert.equal(result.blocking.length, 1);
+  assert.equal(result.blocking[0].code, 'process-inspection-suite');
+  assert.equal(result.blocking[0].tests, 2);
+});
+
+test('a generic child-process call without a ps probe is never a suite blocker', (t) => {
+  const { root, write } = fixture(t);
+  write(
+    'lib/store.mjs',
+    "import { execFile } from 'node:child_process';\nexport async function acquireMutationLease() {\n  return execFile('node', ['--version']);\n}\n",
+  );
+  write('lib/index.mjs', "export * from './store.mjs';\n");
+  write('test/lease.test.mjs', `${LEASE_IMPORT}test('a', async () => {\n  await acquireMutationLease(1);\n});\n`);
+  const result = preflightVerifier({ repoPath: root, testCommand: SUITE_COMMAND });
+  assert.equal(result.status, 'warning');
+  assert.equal(result.blocking, undefined);
+  assert.deepEqual(result.warnings, [{ code: 'child-process', path: 'lib/store.mjs', testFiles: ['test/lease.test.mjs'] }]);
+});
+
+test('an owned ps suite is mustRun, names no single test and says to verify in the primary', (t) => {
+  const { root, write } = fixture(t);
+  psFixture(write);
+  write('test/lease.test.mjs', `${LEASE_IMPORT}test('a', async () => {\n  await acquireMutationLease(1);\n});\n`);
+  const result = preflightVerifier({
+    repoPath: root,
+    testCommand: SUITE_COMMAND,
+    ownedPaths: ['test/lease.test.mjs'],
+    writeScope: ['test/lease.test.mjs'],
+  });
+  assert.equal(result.status, 'blocking');
+  assert.equal(result.blocking[0].code, 'process-inspection-suite');
+  assert.equal(result.blocking[0].mustRun, true);
+  assert.equal(result.blocking[0].testName, undefined);
+  assert.equal(result.testNameExclusion, undefined);
+  assert.equal(result.mustRunBlockers, 1);
+  const message = verifierBlockingMessage(result);
+  assert.match(message, /this suite is in ownedPaths, so omit testCommand/);
+  assert.match(message, /verify it in the primary with offload_apply verifiedBy, because applyThenVerify runs under the same sandbox/);
+  // No per-test skip can help a suite that fails in every test, so the refusal never says to keep running it.
+  assert.doesNotMatch(message, /testCommand must keep running them|skip only the listed test name/);
+  assert.match(message, /The blocked suites are in ownedPaths and fail in every test: omit testCommand/);
+  assert.doesNotMatch(verifierPreflightLines(result).join('\n'), /testCommand must keep running them/);
+});
+
+test('the ps suite blocker line and refusal message are exact', (t) => {
+  const { root, write } = fixture(t);
+  psFixture(write);
+  write('test/lease.test.mjs', `${LEASE_IMPORT}test('a', async () => {\n  await acquireMutationLease(1);\n});\n`);
+  const result = preflightVerifier({ repoPath: root, testCommand: SUITE_COMMAND });
+  const message = verifierBlockingMessage(result);
+  const parts = message.split(' | ');
+  assert.equal(
+    parts[0],
+    'verifier preflight refused the start: the testCommand runs writes the verifier sandbox is certain to deny, so the job would end VERIFY_ENV_FAILED after spending its budget.',
+  );
+  assert.equal(parts[1], 'A suite that reaches a ps probe in every test cannot pass in the verifier.');
+  assert.equal(
+    parts[2],
+    'verifier blocker: test/lease.test.mjs: this suite cannot pass in the verifier: every one of its 1 test(s) reaches the ps process-inspection probe at lib/store.mjs:5, and the verifier sandbox denies exec of /bin/ps (spawn EPERM) — drop the suite from testCommand and run it in the primary checkout, or pass acceptVerifierBlockers: true to start anyway',
+  );
+});
+
+// The shape of a repository whose runner script imports every suite and runs the ones it is given.
+const LEDGER_COMMAND = 'node --import ./scripts/test-stubs/register.mjs scripts/test-runner.js application-authority-ledger-store.js';
+const LEDGER_SUITE = 'scripts/tests/application-authority-ledger-store.js';
+const ledgerStore = (extraMethod = '') => `import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
+const execFileAsync = promisify(execFile);
+export class AuthorityLedgerStore {
+  async appendReceiptPage() {
+    return withMutationLease(this.root, async () => {});
+  }
+  async finalizePendingJournal() {
+    return withMutationLease(this.root, async () => {});
+  }
+${extraMethod}}
+export async function createAuthorityLedgerStore(root) {
+  return new AuthorityLedgerStore(root);
+}
+export async function openAuthorityLedgerStore(root) {
+  return new AuthorityLedgerStore(root);
+}
+async function withMutationLease() {
+  await acquireMutationLease();
+}
+async function acquireMutationLease() {
+  await currentProcessStartIdentity();
+}
+async function currentProcessStartIdentity() {
+  return processStartIdentity(process.pid);
+}
+async function processStartIdentity(pid) {
+  if (process.platform === 'darwin') return darwinProcessStartIdentity(pid);
+}
+async function darwinProcessStartIdentity(pid) {
+  await execFileAsync('/bin/ps', ['-o', 'lstart=', '-p', String(pid)]);
+}
+`;
+const ledgerEntries = (bodies) =>
+  `import { createAuthorityLedgerStore, openAuthorityLedgerStore } from '../test-dependencies.js';\nimport { helper } from './helpers.js';\nexport default [\n${bodies
+    .map(
+      (body, index) =>
+        `  {\n    name: '${'abc'[index]}',\n    run: async () => {\n      const store = await createAuthorityLedgerStore('dir');\n      helper();\n      ${body}\n    },\n  },\n`,
+    )
+    .join('')}];\n`;
+const ledgerFixture = (write, { bodies, store = ledgerStore(), helpers = 'export function helper() {\n  return 1;\n}\n', runner }) => {
+  write('apps/store.js', store);
+  write('scripts/test-dependencies.js', "export { createAuthorityLedgerStore, openAuthorityLedgerStore } from '../apps/store.js';\n");
+  write('scripts/test-stubs/register.mjs', 'export {};\n');
+  write('scripts/tests/helpers.js', helpers);
+  write('scripts/tests/other-suite.js', "export default [{ name: 'o', run: async () => {} }];\n");
+  write(LEDGER_SUITE, ledgerEntries(bodies));
+  write(
+    'scripts/test-runner.js',
+    runner ??
+      "import ledger from './tests/application-authority-ledger-store.js';\nimport other from './tests/other-suite.js';\nfor (const test of [...ledger, ...other]) await test.run();\n",
+  );
+};
+
+test('object-style test entries that each reach a ps probe through method calls block the suite, not the runner', (t) => {
+  const { root, write } = fixture(t);
+  ledgerFixture(write, {
+    bodies: ["await store.appendReceiptPage('x', []);", 'await store.finalizePendingJournal();', "await store.appendReceiptPage('y', []);"],
+  });
+  const result = preflightVerifier({ repoPath: root, testCommand: LEDGER_COMMAND });
+  assert.equal(result.status, 'blocking');
+  assert.deepEqual(result.blocking, [
+    { code: 'process-inspection-suite', path: LEDGER_SUITE, probe: 'apps/store.js', probeLine: 31, tests: 3 },
+  ]);
+});
+
+test('an object-style suite with an entry that never reaches the ps probe is not blocking', (t) => {
+  const { root, write } = fixture(t);
+  ledgerFixture(write, { bodies: ["await store.appendReceiptPage('x', []);", 'await store.finalizePendingJournal();', 'void store;'] });
+  const result = preflightVerifier({ repoPath: root, testCommand: LEDGER_COMMAND });
+  assert.ok(!(result.blocking ?? []).some((finding) => finding.code === 'process-inspection-suite'));
+  assert.ok(result.warnings.some((warning) => warning.code === 'process-inspection' && warning.path === 'apps/store.js'));
+});
+
+test('a generic name another module defines, and a runner calls at module scope, does not widen a suite', (t) => {
+  const { root, write } = fixture(t);
+  ledgerFixture(write, {
+    bodies: ["await store.appendReceiptPage('x', []);", 'void store;'],
+    helpers: 'export function helper() {\n  return 1;\n}\nexport function run(store) {\n  return store.appendReceiptPage();\n}\n',
+    runner:
+      "import ledger from './tests/application-authority-ledger-store.js';\nimport { run } from './tests/helpers.js';\nrun({});\nfor (const test of ledger) await test.run();\n",
+  });
+  const result = preflightVerifier({ repoPath: root, testCommand: LEDGER_COMMAND });
+  assert.ok(!(result.blocking ?? []).some((finding) => finding.code === 'process-inspection-suite'));
+});
+
+test('a member call to a stop-listed name defined in the store does not reach the ps probe', (t) => {
+  const { root, write } = fixture(t);
+  ledgerFixture(write, {
+    store: ledgerStore('  async open() {\n    return withMutationLease(this.root, async () => {});\n  }\n'),
+    bodies: ['await store.open();', 'await store.open();'],
+  });
+  const result = preflightVerifier({ repoPath: root, testCommand: LEDGER_COMMAND });
+  assert.ok(!(result.blocking ?? []).some((finding) => finding.code === 'process-inspection-suite'));
+  // The same entries calling a distinctive method name do reach it.
+  const other = fixture(t);
+  ledgerFixture(other.write, {
+    store: ledgerStore('  async open() {\n    return withMutationLease(this.root, async () => {});\n  }\n'),
+    bodies: ['await store.finalizePendingJournal();', 'await store.finalizePendingJournal();'],
+  });
+  const control = preflightVerifier({ repoPath: other.root, testCommand: LEDGER_COMMAND });
+  assert.equal(control.blocking?.[0]?.code, 'process-inspection-suite');
+  assert.equal(control.blocking[0].tests, 2);
+});
+
+test('a function header with destructured default parameters still names the function its calls sit in', (t) => {
+  const { root, write } = fixture(t);
+  write(
+    'lib/store.mjs',
+    "import { execFile } from 'node:child_process';\nasync function probe(pid) {\n  return execFile('/bin/ps', ['-p', String(pid)]);\n}\nasync function recover(dir) {\n  return probe(1);\n}\nexport async function openStore(dir, { namespace = 'n', verifyAll = false } = {}) {\n  return recover(dir);\n}\n",
+  );
+  write(
+    'test/open.test.mjs',
+    "import test from 'node:test';\nimport { openStore } from '../lib/store.mjs';\ntest('a', async () => {\n  await openStore('x');\n});\ntest('b', async () => {\n  await openStore('y', { verifyAll: true });\n});\n",
+  );
+  const result = preflightVerifier({ repoPath: root, testCommand: 'node --test test/open.test.mjs' });
+  // Before the fix the `{` of the parameter list was taken for the body, so openStore never reached the probe.
+  assert.deepEqual(result.blocking, [
+    { code: 'process-inspection-suite', path: 'test/open.test.mjs', probe: 'lib/store.mjs', probeLine: 3, tests: 2 },
+  ]);
+});

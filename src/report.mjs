@@ -127,10 +127,31 @@ function nextActionLines(job, { reportMode, violations, files, continuationReaso
     !job.verify.result.timedOut &&
     !job.verify.result.cancelled &&
     !isVerifierEnvironmentKind(environmentFailure?.kind);
-  if (verifiedNoFinish || budgetVerified) nextActions.unshift('offload_apply with applyThenVerify (recommended after diff review)');
+  const narrowed = narrowedCommand(environmentFailure);
+  if (!reportMode && narrowed && !violations.length && mutationSettled && appliable && files.length)
+    nextActions.unshift(`offload_apply with applyThenVerify \`${scalar(narrowed)}\``);
+  else if (verifiedNoFinish || budgetVerified) nextActions.unshift('offload_apply with applyThenVerify (recommended after diff review)');
   else if (!reportMode && !violations.length && mutationSettled && appliable && files.length)
     nextActions.push('apply (after your own check)');
   return { nextActions, verifiedNoFinish, budgetVerified };
+}
+
+/** The recorded applyThenVerify command for a preexisting-unchanged failure, if one was derived. */
+function narrowedCommand(environmentFailure) {
+  return environmentFailure?.kind === 'preexisting-unchanged' &&
+    typeof environmentFailure.applyThenVerify === 'string' &&
+    environmentFailure.applyThenVerify.trim()
+    ? environmentFailure.applyThenVerify
+    : undefined;
+}
+function narrowedAdvice(environmentFailure) {
+  const excludes = Array.isArray(environmentFailure?.excludes) ? environmentFailure.excludes.map((file) => scalar(file)).join(', ') : '';
+  const command = narrowedCommand(environmentFailure);
+  if (command)
+    return ` The only check that can pass in the verifier now excludes ${excludes}: after reviewing the diff, call offload_apply with applyThenVerify \`${scalar(command)}\`, and run the excluded suite(s) yourself in the primary checkout.`;
+  if (environmentFailure?.kind === 'preexisting-unchanged' && environmentFailure.narrowing && excludes)
+    return ` No narrowed command could be derived (${scalar(environmentFailure.narrowing)}): drop ${excludes} from the check by hand, or run the suite in the primary and pass verifiedBy.`;
+  return '';
 }
 
 /** Advice for a verifier-environment failure, which is not a repair-able code failure. */
@@ -154,7 +175,7 @@ function environmentLine(job, environmentFailure, { reportMode, primaryChecked, 
                   : environmentFailure.kind === 'loopback-denied'
                     ? ' A test bound a local TCP port, which the verifier sandbox denies unless verifier.allowLoopback is enabled in the Offload config. Run those suites in the primary checkout and give the next job a testCommand without them; do not have the worker rewrite the existing server fixtures.'
                     : environmentFailure.kind === 'preexisting-unchanged'
-                      ? ' Every failing test is one this job did not change and fails identically on the untouched start snapshot, so the failures are pre-existing or environmental, not caused by the worker: confirm them in the primary checkout, and give the next job a testCommand that excludes them or use verifierMode "baseline-diff".'
+                      ? ` Every failing test is one this job did not change and fails identically on the untouched start snapshot, so the failures are pre-existing or environmental, not caused by the worker: confirm them in the primary checkout, and give the next job a testCommand that excludes them or use verifierMode "baseline-diff".${narrowedAdvice(environmentFailure)}`
                       : environmentFailure.kind === 'sandbox-dominated'
                         ? " Most of the suite's child-process/Git fixtures cannot run in the verifier sandbox, so the runs are no evidence about the change: run that suite in the primary checkout, and give the next job a testCommand without those files."
                         : ''

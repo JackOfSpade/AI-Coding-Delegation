@@ -1,4 +1,4 @@
-import { existsSync, realpathSync } from 'node:fs';
+import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { compactReport, terminalStatuses } from './report.mjs';
@@ -830,6 +830,48 @@ const DEPENDENCY_STATES = new Set([
   'link-failed',
   'not-linked',
 ]);
+const MAX_NARROWED_COMMAND = 2000;
+const MAX_LITERAL_SCAN_BYTES = 512 * 1024;
+const TEST_CODE_FILE = /\.(?:test|spec)\.[cm]?[jt]sx?$|(?:^|\/)test_[^/]*\.py$|_test\.py$/;
+// The suites a preexisting-unchanged failure sits in: files named by the
+// failure output, else test files holding a failing test's leaf name as a string literal.
+function failingSuiteFiles({ files, failing, repoPath, resolvedFiles }) {
+  const named = verifierFiles(files);
+  if (named.length) return named;
+  const leaves = [...new Set((failing ?? []).map((name) => String(name).split(' > ').pop().trim()).filter(Boolean))];
+  if (!leaves.length) return [];
+  const found = [];
+  for (const file of verifierFiles((resolvedFiles ?? []).filter((candidate) => TEST_CODE_FILE.test(candidate)))) {
+    try {
+      const path = join(repoPath, file);
+      if (statSync(path).size > MAX_LITERAL_SCAN_BYTES) continue;
+      const text = readFileSync(path, 'utf8');
+      if (leaves.some((leaf) => [`'${leaf}'`, `"${leaf}"`, `\`${leaf}\``].some((literal) => text.includes(literal)))) found.push(file);
+    } catch {
+      // Unreadable: not identified.
+    }
+  }
+  return found;
+}
+// Adds applyThenVerify + excludes, or excludes + narrowing, to a
+// preexisting-unchanged environment. Any error leaves it unchanged.
+function narrowedEnvironment(environment, { failing, repoPath, testCommand, denyRead, resolvedFiles }) {
+  if (environment?.kind !== 'preexisting-unchanged') return environment;
+  try {
+    const suites = failingSuiteFiles({ files: environment.files, failing, repoPath, resolvedFiles });
+    if (!suites.length) return environment;
+    const narrowed = narrowTestCommand({ repoPath, testCommand, denyRead, files: suites });
+    if (!narrowed) return environment;
+    const excludes = verifierFiles(narrowed.drop?.length ? narrowed.drop : suites);
+    if (typeof narrowed.command === 'string' && narrowed.command.trim() && narrowed.command.length <= MAX_NARROWED_COMMAND)
+      return { ...environment, applyThenVerify: narrowed.command, excludes };
+    if (typeof narrowed.reason === 'string' && narrowed.reason)
+      return { ...environment, excludes, narrowing: narrowed.reason.slice(0, 240) };
+    return environment;
+  } catch {
+    return environment;
+  }
+}
 const validRuntimePreflight = (value) =>
   !!value && typeof value === 'object' && !Array.isArray(value) && Object.keys(value).length === 1 && value.server === 'current';
 const safeVerifyEnvironment = (value) =>
@@ -839,6 +881,11 @@ const safeVerifyEnvironment = (value) =>
         detail: String(value.detail ?? '').slice(0, 240),
         ...(verifierFiles(value.files).length ? { files: verifierFiles(value.files) } : {}),
         ...(value.specifier ? { specifier: String(value.specifier).slice(0, 214) } : {}),
+        ...(typeof value.applyThenVerify === 'string' && value.applyThenVerify.trim()
+          ? { applyThenVerify: value.applyThenVerify.slice(0, MAX_NARROWED_COMMAND) }
+          : {}),
+        ...(verifierFiles(value.excludes).length ? { excludes: verifierFiles(value.excludes) } : {}),
+        ...(typeof value.narrowing === 'string' && value.narrowing.trim() ? { narrowing: value.narrowing.slice(0, 240) } : {}),
         ...(value.kind === 'native-module-crash' && /^[A-Za-z0-9_.-]{1,120}$/.test(value.module) ? { module: value.module } : {}),
         ...(value.kind === 'native-module-crash' && /^[A-Za-z0-9_.-]{1,120}$/.test(value.nativeModule)
           ? { nativeModule: value.nativeModule }
@@ -3836,6 +3883,7 @@ export class JobManager {
             const shown = failing.slice(0, 3).map((name) => (name.length > 60 ? `${name.slice(0, 59)}…` : name));
             environment = {
               kind: 'preexisting-unchanged',
+              failingTests: failing.slice(0, 64),
               detail: `${failing.length} failing test(s), none changed by this job, fail identically on the untouched start snapshot (${shown.join('; ')}${failing.length > shown.length ? '; …' : ''}); a repair round cannot fix them: check them in the primary checkout`,
             };
           }
@@ -3858,7 +3906,15 @@ export class JobManager {
     let environmentObservation;
     if (environment) {
       const scan = preflightVerifier({ repoPath: executionPath, testCommand: job.testCommand, denyRead: job.denyRead });
-      environment = { ...environment, files: verifierFailureFiles(verify, scan?.resolvedFiles) };
+      const { failingTests, ...plainEnvironment } = environment;
+      environment = { ...plainEnvironment, files: verifierFailureFiles(verify, scan?.resolvedFiles) };
+      environment = narrowedEnvironment(environment, {
+        failing: failingTests,
+        repoPath: executionPath,
+        testCommand: job.testCommand,
+        denyRead: job.denyRead,
+        resolvedFiles: scan?.resolvedFiles,
+      });
       environmentObservation = { ...safeVerifyEnvironment(environment), observedAt: this.now().toISOString() };
     }
     // A baseline that could not prove "no new failures" is a failure that no

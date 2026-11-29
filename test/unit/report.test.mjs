@@ -1961,3 +1961,68 @@ test('a passed review packet with drifted quotes says how many were cited off', 
   assert.match(clean, /^Review packet: passed - 2\/2 quotes verified, 0 uncertain$/m);
   assert.doesNotMatch(clean, /cited off by up to 8 lines/);
 });
+
+test('a preexisting-unchanged report names the exact applyThenVerify command and the excluded suites, and offers it first', () => {
+  const job = (verifyEnvironment, extra = {}) => ({
+    id: 'oj-pre',
+    status: 'VERIFY_ENV_FAILED',
+    workspacePath: '/w',
+    files: [{ path: 'src/a.js', status: 'M' }],
+    verifyEnvironment: { kind: 'preexisting-unchanged', detail: '2 failing test(s), none changed by this job', ...verifyEnvironment },
+    ...extra,
+  });
+  const command = 'node --test src/ok.test.mjs';
+  const report = compactReport(job({ applyThenVerify: command, excludes: ['src/t.test.mjs', 'src/u.test.mjs'] }));
+  assert.ok(
+    report.includes(
+      ' The only check that can pass in the verifier now excludes src/t.test.mjs, src/u.test.mjs: after reviewing the diff, call offload_apply with applyThenVerify `node --test src/ok.test.mjs`, and run the excluded suite(s) yourself in the primary checkout.',
+    ),
+  );
+  assert.ok(
+    report
+      .split('\n')
+      .find((line) => line.startsWith('next:'))
+      .startsWith('next: offload_apply with applyThenVerify `node --test src/ok.test.mjs` · '),
+  );
+  // Without the recorded command the existing advice and next actions are unchanged.
+  const plain = compactReport(job({}));
+  assert.doesNotMatch(plain, /The only check that can pass|No narrowed command/);
+  assert.doesNotMatch(
+    plain.split('\n').find((line) => line.startsWith('next:')),
+    /applyThenVerify `/,
+  );
+  // A job that cannot be applied does not get the apply action first.
+  const blocked = compactReport(job({ applyThenVerify: command, excludes: ['src/t.test.mjs'] }, { files: [] }));
+  assert.doesNotMatch(
+    blocked.split('\n').find((line) => line.startsWith('next:')),
+    /applyThenVerify `/,
+  );
+  // Another kind never reads the field.
+  const other = compactReport(job({ kind: 'loopback-denied', applyThenVerify: command, excludes: ['src/t.test.mjs'] }));
+  assert.doesNotMatch(other, /The only check that can pass|applyThenVerify `/);
+});
+
+test('a preexisting-unchanged report with only a narrowing reason says to drop the suites by hand', () => {
+  const report = compactReport({
+    id: 'oj-pre-narrow',
+    status: 'VERIFY_ENV_FAILED',
+    workspacePath: '/w',
+    files: [{ path: 'src/a.js', status: 'M' }],
+    verifyEnvironment: {
+      kind: 'preexisting-unchanged',
+      detail: '1 failing test(s), none changed by this job',
+      excludes: ['src/t.test.mjs'],
+      narrowing: 'every test file the command names would be dropped',
+    },
+  });
+  assert.ok(
+    report.includes(
+      ' No narrowed command could be derived (every test file the command names would be dropped): drop src/t.test.mjs from the check by hand, or run the suite in the primary and pass verifiedBy.',
+    ),
+  );
+  assert.doesNotMatch(report, /The only check that can pass/);
+  assert.doesNotMatch(
+    report.split('\n').find((line) => line.startsWith('next:')),
+    /applyThenVerify `/,
+  );
+});

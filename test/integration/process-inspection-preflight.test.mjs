@@ -1,0 +1,119 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtemp } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { JobStore } from '../../src/store.mjs';
+import { JobManager } from '../../src/job-manager.mjs';
+import { gitPatchApplier, gitSnapshots } from '../../src/core.mjs';
+import {
+  cleanupIsolatedWorktree,
+  createIsolatedWorktree,
+  integrateRecordedTree,
+  openIsolatedWorktree,
+  pinJobTrees,
+} from '../../src/worktree.mjs';
+import { cleanup, git, makeRepo, write } from '../unit/helpers.mjs';
+
+// The real JobManager with only the worker and the command verifier injected.
+async function harness() {
+  const repo = makeRepo();
+  const gitDir = await mkdtemp(`${tmpdir()}/offload-psinspect-`);
+  const counters = { runs: 0 };
+  const manager = new JobManager({
+    store: new JobStore({ gitDir }),
+    snapshots: gitSnapshots(),
+    worker: {
+      run: async () => {
+        counters.runs += 1;
+        return { status: 'DONE', turns: 1 };
+      },
+    },
+    runner: { verify: async () => ({ command: 'x', verdict: 'PASS', result: { code: 0, stdout: '', stderr: '', sandbox: 'macos' } }) },
+    config: {
+      repoPath: repo,
+      git: { branch: async (path) => git(path, ['branch', '--show-current']), head: async (path) => git(path, ['rev-parse', 'HEAD']) },
+      applyPatch: (...args) => gitPatchApplier(...args),
+      isolation: {
+        create: createIsolatedWorktree,
+        open: openIsolatedWorktree,
+        cleanup: cleanupIsolatedWorktree,
+        integrateRecorded: integrateRecordedTree,
+        pin: pinJobTrees,
+      },
+    },
+  });
+  return { repo, manager, store: manager.store, counters };
+}
+
+const STORE = `import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
+const execFileAsync = promisify(execFile);
+async function darwinProcessStartIdentity(pid) {
+  return execFileAsync('/bin/ps', ['-o', 'lstart=', '-p', String(pid)]);
+}
+export async function processStartIdentity(pid) {
+  return darwinProcessStartIdentity(pid);
+}
+export async function acquireMutationLease(pid) {
+  return processStartIdentity(pid);
+}
+`;
+
+test('a suite whose every test reaches a ps probe refuses the start before any job exists, unless accepted', async () => {
+  const h = await harness();
+  try {
+    write(join(h.repo, 'lib/store.mjs'), STORE);
+    write(join(h.repo, 'lib/index.mjs'), "export * from './store.mjs';\n");
+    write(
+      join(h.repo, 'test/lease.test.mjs'),
+      "import test from 'node:test';\nimport { acquireMutationLease } from '../lib/index.mjs';\ntest('a', async () => {\n  await acquireMutationLease(1);\n});\ntest('b', async () => {\n  await acquireMutationLease(2);\n});\n",
+    );
+    write(join(h.repo, 'test/other.test.mjs'), "import test from 'node:test';\ntest('x', () => {});\n");
+    const testCommand = 'node --test test/lease.test.mjs test/other.test.mjs';
+    const before = (await h.store.list({ limit: 100 })).length;
+    await assert.rejects(
+      () => h.manager.start({ repoPath: h.repo, task: 'w', ownedPaths: ['src/**'], testCommand }, { launch: false }),
+      (error) => {
+        assert.match(error.message, /verifier preflight refused the start/);
+        assert.match(error.message, /A suite that reaches a ps probe in every test cannot pass in the verifier\./);
+        assert.match(error.message, /test\/lease\.test\.mjs: this suite cannot pass in the verifier/);
+        assert.match(error.message, /probe at lib\/store\.mjs:5/);
+        assert.match(error.message, /drop test\/lease\.test\.mjs from testCommand: `node --test test\/other\.test\.mjs`/);
+        return true;
+      },
+    );
+    assert.equal((await h.store.list({ limit: 100 })).length, before, 'no job record exists');
+    assert.equal(h.counters.runs, 0);
+    const accepted = await h.manager.start(
+      { repoPath: h.repo, task: 'w', ownedPaths: ['src/**'], testCommand, acceptVerifierBlockers: true },
+      { launch: false },
+    );
+    assert.equal(accepted.verifierPreflight.blockersAccepted, true);
+    assert.equal(accepted.verifierPreflight.status, 'blocking');
+    const finding = accepted.verifierPreflight.findings.find((entry) => entry.code === 'process-inspection-suite');
+    assert.equal(finding.path, 'test/lease.test.mjs');
+    assert.equal(finding.probe, 'lib/store.mjs');
+    assert.equal(finding.probeLine, 5);
+    assert.equal(finding.tests, 2);
+    assert.match(
+      (await h.manager.job(accepted.jobId)).report,
+      /verifier blocker: test\/lease\.test\.mjs: this suite cannot pass in the verifier/,
+    );
+    await h.manager.cancel(accepted.jobId);
+    // A suite with a test that never reaches the probe is only a warning.
+    write(
+      join(h.repo, 'test/mixed.test.mjs'),
+      "import test from 'node:test';\nimport { acquireMutationLease } from '../lib/index.mjs';\ntest('a', async () => {\n  await acquireMutationLease(1);\n});\ntest('b', () => {});\n",
+    );
+    const mixed = await h.manager.start(
+      { repoPath: h.repo, task: 'w', ownedPaths: ['src/**'], testCommand: 'node --test test/mixed.test.mjs' },
+      { launch: false },
+    );
+    assert.equal(mixed.verifierPreflight.status, 'warning');
+    assert.equal(mixed.verifierPreflight.counts.blocking, 0);
+    await h.manager.cancel(mixed.jobId);
+  } finally {
+    cleanup(h.repo);
+  }
+});

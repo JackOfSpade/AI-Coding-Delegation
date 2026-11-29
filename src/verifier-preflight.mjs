@@ -578,7 +578,9 @@ const PY_DEF = /(?:^|\n)([ \t]*)(?:async\s+)?def\s+([A-Za-z_$][\w$]*)\s*\(/g;
 
 /** The brace a function header opens, or -1 when the arrow has an expression body. */
 function functionBodyStart(text, inCode, from) {
-  let parens = 0;
+  // A `function name(` header ends inside its parameter list, where a
+  // destructured default (`{ a = 1 } = {}`) must not be taken for the body.
+  let parens = text[from - 1] === '(' ? 1 : 0;
   for (let index = from; index < Math.min(text.length, from + 400); index++) {
     if (!inCode(index)) continue;
     const char = text[index];
@@ -788,7 +790,7 @@ function scanVerifier({ repoPath, testCommand, denyRead = [], writeScope, ownedP
     if (/(?:^|[\s'"`=])\/(?:private\/)?(?:tmp(?:\/|\b)|var\/folders(?:\/|\b))/m.test(text)) warn('system-temp', path);
     if (/\bchild_process\b|\b(?:execFile(?:Sync)?|spawn(?:Sync)?)\s*\(|\bsubprocess\b|\bos\.(?:system|popen)\s*\(/.test(text))
       warn('child-process', path);
-    if (/(?:['"`]\/?(?:bin\/)?ps['"`]|(?:^|[;&|]\s*|\s)ps\s+-)/m.test(text)) warn('process-inspection', path);
+    if (PROCESS_INSPECTION.test(text)) warn('process-inspection', path);
   };
   const queue = [];
   // The suites a file-filtered runner is given, and what they import, are
@@ -1139,6 +1141,92 @@ function scanVerifier({ repoPath, testCommand, denyRead = [], writeScope, ownedP
     }
     if (promoted.length) warnings.splice(0, warnings.length, ...warnings.filter((warning) => !promoted.includes(warning)));
   }
+  // A ps probe every test of a suite reaches: the verifier sandbox denies exec
+  // of /bin/ps, so no test of that suite can pass there. The warning stays.
+  const scopeCache = new Map();
+  // Runner scripts given file arguments, and files that import the selected
+  // suites to run them, are never suites themselves.
+  const runnerFiles = new Set([
+    ...runners.filter((runner) => runner.operands.length).map((runner) => runner.path),
+    ...[...named].filter((file) => !selectedSuites.has(file) && [...(edges.get(file) ?? [])].some((next) => selectedSuites.has(next))),
+  ]);
+  const psSuiteTests = (suite, probe, probePath) => {
+    // Anonymous callbacks are not function scopes, so a call's `module` flag
+    // also holds inside test callbacks: only brace depth 0 runs on import.
+    const topLevel = (file, call) => {
+      if (!scopeCache.has(file)) scopeCache.set(file, sourceScopes(cache.get(file), file.endsWith('.py')));
+      return scopeCache.get(file).atModuleScope(call.index);
+    };
+    const own = analyze(suite);
+    const text = cache.get(suite);
+    if (!own || typeof text !== 'string') return 0;
+    // A runner never makes a suite wide: it is not part of the suite's closure.
+    const files = [...reachable(suite)].filter((file) => !runnerFiles.has(file) && analyze(file));
+    if (!files.includes(suite)) return 0;
+    // The names each file defines that reach the probe. Within a file the
+    // match is by name; across files only an import binding (bare call) or a
+    // distinctive member name carries it, and nothing the suite defines leaves it.
+    const reach = new Map(files.map((file) => [file, new Set()]));
+    for (const name of probe.chain) reach.get(probePath)?.add(name);
+    const bindings = new Map();
+    const bound = (file) => {
+      if (!bindings.has(file)) bindings.set(file, importBindings(cache.get(file)));
+      return bindings.get(file);
+    };
+    const isMember = (file, call) => {
+      const source = cache.get(file);
+      let at = call.index - 1;
+      while (at >= 0 && /\s/.test(source[at])) at--;
+      return source[at] === '.' && source[at - 1] !== '.';
+    };
+    const reaches = (file, call) => {
+      if (reach.get(file).has(call.name)) return true;
+      let defined = call.name;
+      if (isMember(file, call)) {
+        if (call.name.length < 4 || GENERIC_MEMBER_NAMES.has(call.name)) return false;
+      } else {
+        defined = bound(file).get(call.name);
+        if (!defined) return false;
+      }
+      return files.some((other) => other !== file && other !== suite && reach.get(other).has(defined));
+    };
+    let wide = probe.moduleScope;
+    for (let changed = true; changed;) {
+      changed = false;
+      for (const file of files)
+        for (const call of analyze(file).calls) {
+          if (!reaches(file, call)) continue;
+          if (call.module && topLevel(file, call)) wide = true;
+          for (const name of call.chain)
+            if (!reach.get(file).has(name)) {
+              reach.get(file).add(name);
+              changed = true;
+            }
+        }
+    }
+    const callTests = suiteCallSpans(text, TEST_CALL);
+    const tests = (callTests.length ? callTests : suiteObjectTests(text)).filter((span) => !span.guarded);
+    if (!tests.length) return 0;
+    const hooks = suiteCallSpans(text, HOOK_CALL);
+    const reaching = own.calls.filter((call) => reaches(suite, call));
+    const within = (span) => reaching.some((call) => call.index >= span.start && call.index <= span.end);
+    return wide || hooks.some(within) || tests.every(within) ? tests.length : 0;
+  };
+  const flaggedSuites = new Set();
+  for (const warning of [...warnings]) {
+    if (warning.code !== 'process-inspection' || warning.path === 'testCommand') continue;
+    const probe = psProbe(cache.get(warning.path), warning.path, analyze(warning.path));
+    if (!probe) continue;
+    for (const suite of [...new Set([...named, ...selectedSuites])].sort()) {
+      if (suite === warning.path || flaggedSuites.has(suite) || runnerFiles.has(suite) || !TEST_CODE.test(suite) || suite.endsWith('.py'))
+        continue;
+      if (!reachable(suite).has(warning.path)) continue;
+      const tests = psSuiteTests(suite, probe, warning.path);
+      if (!tests) continue;
+      flaggedSuites.add(suite);
+      blocking.push({ code: 'process-inspection-suite', path: suite, probe: warning.path, probeLine: probe.line, tests });
+    }
+  }
   // Not certain to be denied, so never refused; scoping treats them like the rest.
   let uncertain = uncertainFound;
   let advisory = [];
@@ -1183,6 +1271,12 @@ function scanVerifier({ repoPath, testCommand, denyRead = [], writeScope, ownedP
   const kept = [];
   for (const finding of blocking) {
     if (finding.path === 'testCommand') {
+      kept.push(finding);
+      continue;
+    }
+    // Every test of the suite fails, so no single test can be skipped or named.
+    if (finding.code === 'process-inspection-suite') {
+      if (isOwned(finding.path)) finding.mustRun = true;
       kept.push(finding);
       continue;
     }
@@ -1370,8 +1464,188 @@ function sandboxSkipGuard(text, from, limit, inCode, codeOnly) {
     if (depth < 0) break;
     expr += c;
   }
+  return sandboxSkipExpr(expr);
+}
+
+/** Whether a `skip` expression tests for an unavailable sandbox. */
+function sandboxSkipExpr(expr) {
   return /\bsandbox\w*\s*\(/i.test(expr) || /\w*SANDBOX\w*/.test(expr);
 }
+
+const HOOK_CALL = /\b(?:beforeEach|beforeAll|before)\s*\(/g;
+// A `ps` process-inspection probe: the verifier sandbox denies exec of /bin/ps.
+const PROCESS_INSPECTION = /(?:['"`]\/?(?:bin\/)?ps['"`]|(?:^|[;&|]\s*|\s)ps\s+-)/m;
+
+/** The first `ps` probe that sits in a quoted string of code (a comment, a
+ * template literal fixture or a regex is not a probe): its line, the named
+ * functions around it, and whether it runs at module scope. Undefined when it
+ * is in an anonymous callback, whose caller is not visible here. */
+function psProbe(text, file, analysis) {
+  if (typeof text !== 'string' || file.endsWith('.py')) return undefined;
+  const { inCode, atModuleScope } = sourceScopes(text, false);
+  for (const match of text.matchAll(new RegExp(PROCESS_INSPECTION.source, 'gm'))) {
+    const at = match.index + match[0].lastIndexOf('ps');
+    if (inCode(at)) continue;
+    let start = at;
+    while (start > 0 && !inCode(start - 1)) start--;
+    if (text[start] !== "'" && text[start] !== '"') continue;
+    const moduleScope = atModuleScope(start);
+    const chain = moduleScope ? [] : (analysis?.chainAt(start) ?? []);
+    if (!moduleScope && !chain.length) return undefined;
+    return { line: lineOf(text, at), moduleScope, chain };
+  }
+  return undefined;
+}
+
+/** The call spans (`name(... )`) of a pattern in code, with whether a test's
+ * options skip it inside the verifier sandbox. */
+function suiteCallSpans(text, pattern) {
+  const { inCode } = sourceScopes(text, false);
+  const codeOnly = (from, to) => {
+    let out = '';
+    for (let at = from; at < to; at++) out += inCode(at) ? text[at] : ' ';
+    return out;
+  };
+  const spans = [];
+  for (const match of text.matchAll(pattern)) {
+    if (!inCode(match.index)) continue;
+    const open = text.indexOf('(', match.index);
+    let depth = 0;
+    let end = text.length;
+    for (let at = open; at < text.length; at++) {
+      if (!inCode(at)) continue;
+      if (text[at] === '(') depth++;
+      else if (text[at] === ')' && !--depth) {
+        end = at;
+        break;
+      }
+    }
+    const guarded = match.length > 2 && sandboxSkipGuard(text, match.index + match[0].length, end, inCode, codeOnly);
+    spans.push({ start: match.index, end, guarded });
+  }
+  return spans;
+}
+
+const OBJECT_TEST_FUNCTION = /(?<![\w$.])(?:run|fn|test)\s*:\s*(?:async\s*)?(?:function\b|\([^)]*\)\s*=>|[A-Za-z_$][\w$]*\s*=>)/;
+const OBJECT_TEST_METHOD = /(?<![\w$.])(?:async\s+)?(?:run|fn|test)\s*\([^)]*\)\s*\{/;
+
+/** The test cases written as object literals (`{ name: 'a', run: async () => {} }`),
+ * for suites that export a list instead of calling test()/it(): each span is the
+ * literal's braces. A `skip` option counts as a guard only when it tests the sandbox. */
+function suiteObjectTests(text) {
+  const { inCode } = sourceScopes(text, false);
+  const found = new Map();
+  for (const match of text.matchAll(/(?<![\w$.])name\s*:/g)) {
+    if (!inCode(match.index)) continue;
+    let depth = 0;
+    let start = -1;
+    for (let at = match.index - 1; at >= 0; at--) {
+      if (!inCode(at)) continue;
+      const c = text[at];
+      if (')]}'.includes(c)) depth++;
+      else if ('([{'.includes(c)) {
+        if (depth) depth--;
+        else {
+          if (c === '{') start = at;
+          break;
+        }
+      }
+    }
+    if (start < 0 || found.has(start)) continue;
+    let end = -1;
+    depth = 0;
+    for (let at = start; at < text.length; at++) {
+      if (!inCode(at)) continue;
+      if ('([{'.includes(text[at])) depth++;
+      else if (')]}'.includes(text[at]) && !--depth) {
+        end = at;
+        break;
+      }
+    }
+    if (end < 0) continue;
+    // The literal's own properties: nested braces, strings and comments blanked.
+    let top = '';
+    depth = 0;
+    for (let at = start; at <= end; at++) {
+      const c = inCode(at) ? text[at] : ' ';
+      if ('([{'.includes(c)) {
+        top += depth === 1 ? c : ' ';
+        depth++;
+      } else if (')]}'.includes(c)) {
+        depth--;
+        top += depth === 1 ? c : ' ';
+      } else top += depth === 1 ? c : ' ';
+    }
+    if (!/(?<![\w$.])name\s*:/.test(top)) continue;
+    if (!OBJECT_TEST_FUNCTION.test(top) && !OBJECT_TEST_METHOD.test(top)) continue;
+    let guarded = false;
+    const key = /(?<![\w$.])skip\s*:/.exec(top);
+    if (key) {
+      let expr = '';
+      depth = 0;
+      for (let i = key.index + key[0].length; i < top.length; i++) {
+        const c = top[i];
+        if ('([{'.includes(c)) depth++;
+        else if (')]}'.includes(c)) depth--;
+        else if (c === ',' && depth === 0) break;
+        if (depth < 0) break;
+        expr += c;
+      }
+      guarded = sandboxSkipExpr(expr);
+    }
+    found.set(start, { start, end, guarded });
+  }
+  const spans = [...found.values()];
+  return spans
+    .filter((span) => !spans.some((other) => other !== span && other.start < span.start && span.end < other.end))
+    .sort((a, b) => a.start - b.start);
+}
+
+/** The local names a file binds through import, require or re-export clauses,
+ * each mapped to the name the other module exports it under. */
+function importBindings(text) {
+  const bindings = new Map();
+  if (typeof text !== 'string') return bindings;
+  const { inCode } = sourceScopes(text, false);
+  const ident = /^[A-Za-z_$][\w$]*$/;
+  const named = (list, separator) => {
+    for (const part of list.split(',')) {
+      const [imported, local] = part
+        .replace(/^\s*type\s+/, '')
+        .split(separator)
+        .map((word) => word.trim());
+      if (ident.test(imported ?? '') && (local === undefined || ident.test(local))) bindings.set(local ?? imported, imported);
+    }
+  };
+  for (const match of text.matchAll(/\bimport\s+([^'"();]+?)\s*from\s*['"]/g)) {
+    if (!inCode(match.index)) continue;
+    const braces = /\{([^}]*)\}/.exec(match[1]);
+    if (braces) named(braces[1], /\s+as\s+/);
+    const rest = match[1].replace(/\{[^}]*\}/, '');
+    const space = /\*\s*as\s+([A-Za-z_$][\w$]*)/.exec(rest);
+    if (space) bindings.set(space[1], space[1]);
+    const first = /^\s*([A-Za-z_$][\w$]*)\s*(?:,|$)/.exec(rest);
+    if (first && first[1] !== 'type') bindings.set(first[1], first[1]);
+  }
+  for (const match of text.matchAll(/\bexport\s*(?:\{([^}]*)\}|\*\s*as\s+([A-Za-z_$][\w$]*))\s*from\s*['"]/g)) {
+    if (!inCode(match.index)) continue;
+    if (match[1] !== undefined) named(match[1], /\s+as\s+/);
+    else bindings.set(match[2], match[2]);
+  }
+  for (const match of text.matchAll(/\b(?:const|let|var)\s+(\{[^}]*\}|[A-Za-z_$][\w$]*)\s*=\s*(?:await\s+)?require\s*\(/g)) {
+    if (!inCode(match.index)) continue;
+    if (match[1].startsWith('{')) named(match[1].slice(1, -1), ':');
+    else bindings.set(match[1], match[1]);
+  }
+  return bindings;
+}
+
+// Member names too common to say which definition a `.name(` call means.
+const GENERIC_MEMBER_NAMES = new Set(
+  'run start stop call apply bind then catch finally close open init setup main exec test each emit send read write next push get set has add delete map filter reduce forEach collect handle resolve reject end on once'.split(
+    ' ',
+  ),
+);
 
 const compileNamePattern = (value) => {
   try {
@@ -1599,6 +1873,8 @@ const BLOCKING_ADVICE = {
     'the verifier can write only ownedPaths, extraWritable and its per-run TMPDIR; create it under os.tmpdir(), or declare it in extraWritable (never integrated)',
   'loopback-listen':
     'the verifier sandbox denies bind unless verifier.allowLoopback is enabled, so the run is certain to end VERIFY_ENV_FAILED (loopback-denied); drop the suite from testCommand and run it in the primary, enable verifier.allowLoopback, or pass acceptVerifierBlockers: true',
+  'process-inspection-suite':
+    'drop the suite from testCommand and run it in the primary checkout, or pass acceptVerifierBlockers: true to start anyway',
 };
 /** Why a blocker inside the job's own suite cannot be dropped from testCommand,
  * and the command that skips only the test it fails in. */
@@ -1620,6 +1896,12 @@ function verifierBlockingLines(value, { limit = MAX_FINDINGS } = {}) {
   const lines = shown.slice(0, limit).map((finding) => {
     const place = `${finding.path}${Number.isInteger(finding.line) ? `:${finding.line}` : ''}`;
     const runBy = finding.testFiles?.length ? `; run by ${finding.testFiles.join(', ')}` : '';
+    if (finding.code === 'process-inspection-suite') {
+      const fix = finding.mustRun
+        ? 'this suite is in ownedPaths, so omit testCommand (or drop the suite from it) and verify it in the primary with offload_apply verifiedBy, because applyThenVerify runs under the same sandbox and cannot pass either'
+        : BLOCKING_ADVICE[finding.code];
+      return `verifier blocker: ${finding.path}: this suite cannot pass in the verifier: every one of its ${finding.tests} test(s) reaches the ps process-inspection probe at ${finding.probe}:${finding.probeLine}, and the verifier sandbox denies exec of /bin/ps (spawn EPERM) — ${fix}`;
+    }
     // A file testCommand must run cannot be dropped, so say so before the fix.
     const advice = finding.mustRun ? `${mustRunAdvice(value, finding)} | ${BLOCKING_ADVICE[finding.code]}` : BLOCKING_ADVICE[finding.code];
     // A listener finding has no write target, only the line that opens it.
@@ -1704,14 +1986,24 @@ function customRunnerAlternative(value) {
   return `omit testCommand (the job ends DONE_UNVERIFIED) and, after review, verify with offload_apply applyThenVerify running the job's own suites directly (e.g. \`node --test <the job's test files>\`); applyThenVerifyIn "scratch" still denies /tmp`;
 }
 
+/** Whether every blocker in an owned suite is a suite-wide ps probe, which no
+ * per-test filter or kept testCommand can make pass. */
+const psSuitesOnly = (value) =>
+  Array.isArray(value?.blocking) &&
+  value.blocking.some((finding) => finding?.mustRun) &&
+  value.blocking.every((finding) => !finding?.mustRun || finding.code === 'process-inspection-suite');
+
 /** The refusal `offload_start` raises for blocking findings, before any job exists. */
 export function verifierBlockingMessage(value) {
   return (
     [
       'verifier preflight refused the start: the testCommand runs writes the verifier sandbox is certain to deny, so the job would end VERIFY_ENV_FAILED after spending its budget.',
+      Array.isArray(value?.blocking) && value.blocking.some((finding) => finding?.code === 'process-inspection-suite')
+        ? 'A suite that reaches a ps probe in every test cannot pass in the verifier.'
+        : undefined,
       ...verifierBlockingLines(value, { limit: COMPACT_FINDINGS }),
       ...verifierScopeLines(value),
-      ...(Number.isInteger(value?.mustRunBlockers) && value.mustRunBlockers
+      ...(Number.isInteger(value?.mustRunBlockers) && value.mustRunBlockers && !psSuitesOnly(value)
         ? [
             `verifier preflight: ${value.mustRunBlockers} blocker(s) are in files the job owns (ownedPaths), so testCommand must keep running them${
               value.testNameExclusion?.command
@@ -1728,9 +2020,11 @@ export function verifierBlockingMessage(value) {
       value?.customRunner
         ? `verifier preflight: ${value.customRunner} is a custom runner; baseline-diff can compare only node:test/TAP/jest/vitest/pytest/go/cargo output, so verifierMode "baseline-diff" is not an alternative here; ${customRunnerAlternative(value)}`
         : undefined,
-      value?.mustRunBlockers
-        ? 'Fix the tests, or skip only the listed test name: the suites in ownedPaths must keep running, so dropping them from testCommand is not an option, and acceptVerifierBlockers alone only pays for a run that will end VERIFY_ENV_FAILED.'
-        : 'Fix the tests, declare the listed extraWritable glob, drop the files from testCommand (and check them in the primary), or pass acceptVerifierBlockers: true to start anyway.',
+      value?.mustRunBlockers && psSuitesOnly(value)
+        ? 'The blocked suites are in ownedPaths and fail in every test: omit testCommand (or drop them from it) and verify them in the primary with offload_apply verifiedBy, since applyThenVerify runs under the same sandbox.'
+        : value?.mustRunBlockers
+          ? 'Fix the tests, or skip only the listed test name: the suites in ownedPaths must keep running, so dropping them from testCommand is not an option, and acceptVerifierBlockers alone only pays for a run that will end VERIFY_ENV_FAILED.'
+          : 'Fix the tests, declare the listed extraWritable glob, drop the files from testCommand (and check them in the primary), or pass acceptVerifierBlockers: true to start anyway.',
     ]
       .filter(Boolean)
       // MCP error text drops control characters, so newlines would run lines together.
@@ -1767,7 +2061,7 @@ export function verifierPreflightLines(value, { lean = false } = {}) {
         : `verifier session warning: ${failure.jobId} (${failure.kind}): ${(failure.inCommand ?? failure.files).join(', ') || 'offending files unknown'}; exclude these files from testCommand and check them in the primary before spending again`,
     ),
     narrowingLine(value),
-    ...(Number.isInteger(value.mustRunBlockers) && value.mustRunBlockers
+    ...(Number.isInteger(value.mustRunBlockers) && value.mustRunBlockers && !psSuitesOnly(value)
       ? [
           `verifier preflight: ${value.mustRunBlockers} blocker(s) are in files the job owns (ownedPaths), so testCommand must keep running them${
             value.testNameExclusion?.testName ? `; the failing test is "${value.testNameExclusion.testName}"` : ''
@@ -1796,9 +2090,12 @@ export function verifierPreflightLines(value, { lean = false } = {}) {
   ].filter(Boolean);
 }
 
-const findingView = ({ code, path, line, call, target, extraWritable, runner, mustRun, testName, skippedBy }) => ({
+const findingView = ({ code, path, line, call, target, extraWritable, runner, mustRun, testName, skippedBy, probe, probeLine, tests }) => ({
   code,
   path,
+  ...(typeof probe === 'string' ? { probe } : {}),
+  ...(Number.isInteger(probeLine) ? { probeLine } : {}),
+  ...(Number.isInteger(tests) ? { tests } : {}),
   ...(Number.isInteger(line) ? { line } : {}),
   ...(call ? { call } : {}),
   ...(target ? { target } : {}),

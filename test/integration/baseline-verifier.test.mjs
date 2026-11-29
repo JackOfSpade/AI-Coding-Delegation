@@ -1356,3 +1356,72 @@ test('standard mode: unparseable output keeps the ordinary repair path with no s
     h.finish();
   }
 });
+
+const OK_TEST_FILE = `import { it } from 'node:test';
+it('fine', () => {});
+`;
+const withTwoSuites = () => {
+  const repo = withTestFile();
+  write(join(repo, 'src', 'ok.test.mjs'), OK_TEST_FILE);
+  git(repo, ['add', '.']);
+  git(repo, ['commit', '-m', 'second suite']);
+  return repo;
+};
+
+test('standard mode: a preexisting-unchanged failure in one of two suites records the applyThenVerify command that excludes it', async () => {
+  const h = await harness({ repo: withTwoSuites(), verify: () => spec(OLD) });
+  try {
+    const started = await start(h, {
+      verifierMode: 'standard',
+      maxRepairRounds: 1,
+      testCommand: 'node --test src/t.test.mjs src/ok.test.mjs',
+    });
+    const done = await h.m.wait(started.jobId, { timeoutSec: TIMEOUT_SEC });
+    assert.equal(done.status, 'VERIFY_ENV_FAILED');
+    const job = await h.m.store.get(started.jobId);
+    assert.equal(job.verifyEnvironment.kind, 'preexisting-unchanged');
+    // No failure output names a file, so the suite is found by the leaf name literal.
+    assert.equal(job.verifyEnvironment.applyThenVerify, 'node --test src/ok.test.mjs');
+    assert.deepEqual(job.verifyEnvironment.excludes, ['src/t.test.mjs']);
+    assert.equal(job.verifyEnvironment.narrowing, undefined);
+    assert.equal(job.verifyEnvironment.failingTests, undefined, 'the scratch failing-test list is never stored');
+    assert.equal(done.verifyEnvironment.applyThenVerify, 'node --test src/ok.test.mjs');
+    assert.match(
+      done.report,
+      /The only check that can pass in the verifier now excludes src\/t\.test\.mjs: after reviewing the diff, call offload_apply with applyThenVerify `node --test src\/ok\.test\.mjs`, and run the excluded suite\(s\) yourself in the primary checkout\./,
+    );
+    assert.ok(
+      done.report
+        .split('\n')
+        .find((line) => line.startsWith('next:'))
+        .startsWith('next: offload_apply with applyThenVerify `node --test src/ok.test.mjs` · '),
+      'the narrowed apply is the first next action',
+    );
+  } finally {
+    h.finish();
+  }
+});
+
+test('standard mode: when every suite the command names fails, the narrowing reason and excludes are recorded instead of a command', async () => {
+  const h = await harness({ repo: withTwoSuites(), verify: () => spec(OLD) });
+  try {
+    const started = await start(h, { verifierMode: 'standard', maxRepairRounds: 1, testCommand: 'node --test src/t.test.mjs' });
+    const done = await h.m.wait(started.jobId, { timeoutSec: TIMEOUT_SEC });
+    assert.equal(done.status, 'VERIFY_ENV_FAILED');
+    const job = await h.m.store.get(started.jobId);
+    assert.equal(job.verifyEnvironment.kind, 'preexisting-unchanged');
+    assert.equal(job.verifyEnvironment.applyThenVerify, undefined);
+    assert.deepEqual(job.verifyEnvironment.excludes, ['src/t.test.mjs']);
+    assert.equal(job.verifyEnvironment.narrowing, 'every test file the command names would be dropped');
+    assert.match(
+      done.report,
+      /No narrowed command could be derived \(every test file the command names would be dropped\): drop src\/t\.test\.mjs from the check by hand, or run the suite in the primary and pass verifiedBy\./,
+    );
+    assert.match(
+      done.report.split('\n').find((line) => line.startsWith('next:')),
+      /^next: (?!offload_apply with applyThenVerify)/,
+    );
+  } finally {
+    h.finish();
+  }
+});
