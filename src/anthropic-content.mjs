@@ -89,22 +89,26 @@ export function anthropicContentMatchesAssistant(value, { content, tool_calls: t
 }
 
 // Anthropic binds each thinking signature to the exact conversation that
-// preceded it. Offload elides old tool output in place, which rewrites that
-// prefix; a block whose prefix has since changed must not be replayed. The
-// fingerprint names which earlier tool results were elided in the request that
-// produced an assistant turn; the adapter keeps that turn's thinking only while
-// the current transcript still has exactly that elided set before it.
+// preceded it. Offload elides old tool output in place and may insert notices
+// before a turn that never saw them; either rewrites that prefix, and a block
+// whose prefix has since changed must not be replayed. The v2 fingerprint
+// covers (a) which earlier tool results were elided, (b) how many messages
+// preceded the turn (so an insertion before it shifts the value), and (c) an
+// optional scope string (the adapter's API key/endpoint and replay floor, so
+// thinking is never replayed under another key). The adapter keeps a turn's
+// thinking only while the recomputed value equals the one recorded when the
+// turn was produced. v1 values never match a v2 value, so legacy records drop.
 export const THINKING_PREFIX_PATTERN = /^[0-9a-f]{16}$/;
 export const validThinkingPrefix = (value) => typeof value === 'string' && THINKING_PREFIX_PATTERN.test(value);
 export const hasAnthropicThinking = (value) =>
   Array.isArray(value) && value.some((block) => block?.type === 'thinking' || block?.type === 'redacted_thinking');
-export function thinkingPrefixFingerprint(messages, end = messages?.length ?? 0) {
+export function thinkingPrefixFingerprint(messages, end = messages?.length ?? 0, scope = '') {
   const elided = [];
   const limit = Math.min(end, Array.isArray(messages) ? messages.length : 0);
   for (let index = 0; index < limit; index += 1)
     if (messages[index]?.role === 'tool' && messages[index].elided === true) elided.push(index);
   return createHash('sha256')
-    .update(`offload-thinking-prefix-v1:${elided.join(',')}`)
+    .update(`offload-thinking-prefix-v2:${scope}:${limit}:${elided.join(',')}`)
     .digest('hex')
     .slice(0, 16);
 }

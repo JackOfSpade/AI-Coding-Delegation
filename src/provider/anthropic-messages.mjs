@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { sseEvents } from './sse.mjs';
 import { bestEffort, fetchAbortable, readJsonAbortable } from './abort.mjs';
 import {
@@ -88,21 +89,31 @@ function wireNativeAnthropicContent(value) {
 /**
  * Anthropic binds a thinking signature to the conversation before it, so a
  * block whose prefix Offload has since rewritten (old tool output elided in
- * place) is rejected with HTTP 400. Keep a turn's thinking only while the
- * elided set before it still matches the one recorded when it was produced;
- * a legacy turn without that record keeps it only when nothing before it is
- * elided. Dropping a stale block is what the API itself recommends.
+ * place, or a notice inserted before it) is rejected with HTTP 400. Keep a
+ * turn's thinking only while the v2 fingerprint of the transcript before it,
+ * under this instance's key scope and replay floor, equals the one recorded
+ * when it was produced. A turn with no valid recorded prefix (legacy v1
+ * records cannot be trusted) always loses its thinking, as does every turn
+ * below the replay floor. Dropping a stale block is what the API recommends.
  */
-function replayableAnthropicContent(content, message, messages, index) {
+function replayableAnthropicContent(content, message, messages, index, scope, floor) {
   if (!hasAnthropicThinking(content)) return content;
-  const current = thinkingPrefixFingerprint(messages, index);
-  const intact = validThinkingPrefix(message.thinking_prefix)
-    ? message.thinking_prefix === current
-    : !messages.slice(0, index).some((earlier) => earlier?.role === 'tool' && earlier.elided === true);
+  const intact =
+    index >= floor &&
+    validThinkingPrefix(message.thinking_prefix) &&
+    message.thinking_prefix === thinkingPrefixFingerprint(messages, index, scope);
   return intact ? content : content.filter((block) => block.type !== 'thinking' && block.type !== 'redacted_thinking');
 }
 
-function wireMessages(messages) {
+const wireHasThinking = (wire) =>
+  wire.messages.some(
+    (message) =>
+      message.role === 'assistant' &&
+      Array.isArray(message.content) &&
+      message.content.some((block) => block.type === 'thinking' || block.type === 'redacted_thinking'),
+  );
+
+function wireMessages(messages, scope = '', floor = 0) {
   const system = [];
   const wire = [];
   let toolResults = [];
@@ -176,7 +187,7 @@ function wireMessages(messages) {
               })),
             ]
           : anthropicContentMatchesAssistant(message.anthropic_content, portable)
-            ? replayableAnthropicContent(wireNativeAnthropicContent(message.anthropic_content), message, messages, index)
+            ? replayableAnthropicContent(wireNativeAnthropicContent(message.anthropic_content), message, messages, index, scope, floor)
             : (() => {
                 throw new ProviderError('Anthropic assistant replay does not match tool transaction');
               })();
@@ -258,6 +269,16 @@ export class AnthropicMessagesProvider {
     this.fetch = fetchImpl;
     this.timeoutMs = timeoutMs;
     this.retries = retries;
+    // Thinking signatures are bound to the key that produced them. Keep only a
+    // hash of endpoint+key, never the key itself.
+    this.#keyScope = createHash('sha256').update(`offload-anthropic-thinking-scope:${this.baseUrl}\n${apiKey}`).digest('hex').slice(0, 16);
+  }
+  #keyScope;
+  // Thinking on transcript messages below this index is never replayed. It only
+  // rises, after Anthropic rejects a replayed thinking block.
+  #replayFloor = 0;
+  get #thinkingScope() {
+    return `${this.#keyScope}:${this.#replayFloor}`;
   }
   async #collect(payload, signal, retryLimit = this.retries) {
     // A cancel or deadline that already fired must not start a request, nor
@@ -333,22 +354,50 @@ export class AnthropicMessagesProvider {
       throw new ProviderError('Offload model policy rejected Anthropic request', { kind: 'request' });
     if (!Number.isSafeInteger(max_tokens) || max_tokens < 1 || max_tokens > 131_072)
       throw new ProviderError('max_tokens is required for Anthropic requests');
-    const wire = wireMessages(messages);
-    const choice = wireToolChoice(tool_choice);
-    const events = await this.#collect(
-      {
-        model: requestModel,
-        thinking: { type: 'adaptive' },
-        cache_control: { type: 'ephemeral' },
-        max_tokens,
-        stream: true,
-        tools: wireTools(tools),
-        ...(choice ? { tool_choice: choice } : {}),
-        ...wire,
-      },
-      signal,
-      retryLimit,
-    );
+    const build = () => {
+      const wire = wireMessages(messages, this.#thinkingScope, this.#replayFloor);
+      const choice = wireToolChoice(tool_choice);
+      const wiredTools = wireTools(tools);
+      return {
+        wire,
+        payload: {
+          model: requestModel,
+          thinking: { type: 'adaptive' },
+          cache_control: { type: 'ephemeral' },
+          max_tokens,
+          stream: true,
+          tools: wiredTools,
+          ...(choice ? { tool_choice: choice } : {}),
+          ...wire,
+        },
+      };
+    };
+    let built = build();
+    let replayDropped = false;
+    let events;
+    try {
+      events = await this.#collect(built.payload, signal, retryLimit);
+    } catch (error) {
+      // Anthropic rejected a replayed thinking signature despite the local
+      // check. Strip all thinking already in the transcript and retry once.
+      if (
+        !(error instanceof ProviderError) ||
+        error.kind !== 'http' ||
+        error.status !== 400 ||
+        error.hint !== 'thinking_block' ||
+        !wireHasThinking(built.wire)
+      )
+        throw error;
+      this.#replayFloor = Math.max(this.#replayFloor, messages.length);
+      built = build();
+      replayDropped = true;
+      events = await this.#collect(built.payload, signal, retryLimit);
+    }
+    const flagged = (event) => {
+      if (!replayDropped) return event;
+      replayDropped = false;
+      return { ...event, thinkingReplayDropped: true };
+    };
     // The complete stream may be billed even when its tool JSON or replay
     // blocks are unusable. Recover an unambiguous terminal usage envelope
     // before validating output so the loop can account for that failure.
@@ -466,17 +515,25 @@ export class AnthropicMessagesProvider {
       if (toolCalls.reduce((total, call) => total + call.arguments.length, 0) > MAX_TOOL_ARGUMENT_CHARS)
         throw new ProviderError('Tool arguments exceed size limit', { kind: 'response' });
       const replay = hasThinking ? cloneAnthropicContent(anthropicContent) : undefined;
-      if (text) yield { text, model: modelName };
-      if (toolCalls.length) yield { toolCalls, model: modelName };
+      if (text) yield flagged({ text, model: modelName });
+      if (toolCalls.length) yield flagged({ toolCalls, model: modelName });
       // Sonnet's adaptive thinking is on by default. Its native thinking blocks
       // must be sent back unchanged with the next tool_result user turn; retain
       // the complete ordered assistant response only when that protocol applies.
-      if (replay) yield { anthropicContent: replay, model: modelName };
+      // thinkingPrefix binds that signature to the request's own transcript,
+      // key scope and replay floor, so a later request replays it only while
+      // all three are unchanged.
+      if (replay)
+        yield flagged({
+          anthropicContent: replay,
+          thinkingPrefix: thinkingPrefixFingerprint(messages, messages.length, this.#thinkingScope),
+          model: modelName,
+        });
       const usage = normalizedUsage(inputUsage, outputUsage);
       usageYielded = true;
-      yield { usage, model: modelName };
-      if (truncatedToolCall) yield { truncatedToolCall };
-      if (stop !== undefined) yield { providerFinishReason: stop };
+      yield flagged({ usage, model: modelName });
+      if (truncatedToolCall) yield flagged({ truncatedToolCall });
+      if (stop !== undefined) yield flagged({ providerFinishReason: stop });
     } catch (error) {
       if (billed && !usageYielded) yield billed;
       throw error;

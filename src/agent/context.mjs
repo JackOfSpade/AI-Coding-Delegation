@@ -187,7 +187,10 @@ export class AgentContext {
     if (!plan.protectedIndexes) return;
     const { source, olderToolIndexes, ordinaryEligible } = plan;
     const compact = source.map((message) => cloneMessage(message, { includeElided: true }));
-    for (const index of ordinaryEligible) compact[index].content = toolOutputElisionMarker(compact[index].content.length);
+    for (const index of ordinaryEligible) {
+      compact[index].content = toolOutputElisionMarker(compact[index].content.length);
+      compact[index].elided = true;
+    }
     yield* elideProgressively(
       compact,
       unpinnedFirst(
@@ -217,6 +220,7 @@ export class AgentContext {
 function* elideProgressively(compact, indexes, elidedToolResults) {
   for (const index of indexes) {
     compact[index].content = toolOutputElisionMarker(compact[index].content.length);
+    compact[index].elided = true;
     elidedToolResults++;
     yield { messages: compact.map((message) => cloneMessage(message, { includeElided: true })), elidedToolResults };
   }

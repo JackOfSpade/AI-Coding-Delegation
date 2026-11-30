@@ -72,6 +72,7 @@ export const RUNTIME_CAPABILITIES = Object.freeze({
   preexistingApplyCommand: true,
   observedTurnExtension: true,
   codeShapedHeaderValues: true,
+  thinkingReplayRetry: true,
 });
 
 const moduleDirectory = dirname(fileURLToPath(import.meta.url));

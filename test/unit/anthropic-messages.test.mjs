@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import {
   AnthropicMessagesProvider,
   resolveLatestAnthropicSonnet,
@@ -165,6 +166,7 @@ test('Anthropic Messages provider preserves adaptive thinking blocks for the fol
         content: '',
         tool_calls: [{ id: 'toolu_read', type: 'function', function: { name: 'read_file', arguments: '{"path":"a.js"}' } }],
         anthropic_content: replay,
+        thinking_prefix: first.find((event) => event.anthropicContent).thinkingPrefix,
       },
       { role: 'tool', tool_call_id: 'toolu_read', name: 'read_file', content: 'export const a = 1;' },
     ],
@@ -1279,6 +1281,8 @@ const thoughtTurn = (id, extra = {}) => ({
   ],
   ...extra,
 });
+// The adapter's per-instance scope: sha256 of endpoint and key, plus the replay floor (0).
+const TEST_SCOPE = `${createHash('sha256').update('offload-anthropic-thinking-scope:https://api.anthropic.com\ntest-key').digest('hex').slice(0, 16)}:0`;
 const readResult = (id, extra = {}) => ({ role: 'tool', tool_call_id: id, name: 'read_file', content: `contents of ${id}`, ...extra });
 async function wireOf(messages) {
   let request;
@@ -1309,30 +1313,38 @@ async function wireOf(messages) {
 
 test('a thinking block whose prefix was later elided is dropped; untouched and matching ones are replayed', async () => {
   const user = { role: 'user', content: 'Inspect.' };
-  // Legacy turns (no fingerprint): kept while nothing before them is elided.
+  const stamp = (messages) => thinkingPrefixFingerprint(messages, messages.length, TEST_SCOPE);
+  // Legacy turns (no recorded prefix) cannot be trusted: their thinking is dropped.
   assert.deepEqual(await wireOf([user, thoughtTurn('t1'), readResult('t1'), thoughtTurn('t2'), readResult('t2')]), [
+    ['tool_use'],
+    ['tool_use'],
+  ]);
+  // Turns stamped under the current scope with nothing elided are replayed.
+  const t1 = thoughtTurn('t1', { thinking_prefix: stamp([user]) });
+  const t2 = thoughtTurn('t2', { thinking_prefix: stamp([user, t1, readResult('t1')]) });
+  assert.deepEqual(await wireOf([user, t1, readResult('t1'), t2, readResult('t2')]), [
     ['thinking:sig-t1', 'tool_use'],
     ['thinking:sig-t2', 'tool_use'],
   ]);
   // The first result was elided after t2 was produced: t1's prefix is intact, t2's is not.
   const elided = readResult('t1', { content: '[tool output elided: 16 chars; request a narrower read if needed]', elided: true });
-  assert.deepEqual(await wireOf([user, thoughtTurn('t1'), elided, thoughtTurn('t2'), readResult('t2')]), [
-    ['thinking:sig-t1', 'tool_use'],
-    ['tool_use'],
-  ]);
+  assert.deepEqual(await wireOf([user, t1, elided, t2, readResult('t2')]), [['thinking:sig-t1', 'tool_use'], ['tool_use']]);
   // A turn produced after that elision records it, and stays replayable.
-  const before = [user, thoughtTurn('t1'), elided];
-  const stamped = thoughtTurn('t2', { thinking_prefix: thinkingPrefixFingerprint(before) });
+  const before = [user, t1, elided];
+  const stamped = thoughtTurn('t2', { thinking_prefix: stamp(before) });
   assert.deepEqual(await wireOf([...before, stamped, readResult('t2')]), [
     ['thinking:sig-t1', 'tool_use'],
     ['thinking:sig-t2', 'tool_use'],
   ]);
   // A turn stamped before the elision no longer matches and is dropped.
-  const early = thoughtTurn('t2', { thinking_prefix: thinkingPrefixFingerprint([user, thoughtTurn('t1'), readResult('t1')]) });
+  const early = thoughtTurn('t2', { thinking_prefix: stamp([user, t1, readResult('t1')]) });
   assert.deepEqual(await wireOf([...before, early, readResult('t2')]), [['thinking:sig-t1', 'tool_use'], ['tool_use']]);
+  // A v1-style / foreign-scope prefix is dropped.
+  const foreign = thoughtTurn('t2', { thinking_prefix: thinkingPrefixFingerprint(before, before.length, 'other-scope:0') });
+  assert.deepEqual(await wireOf([...before, foreign, readResult('t2')]), [['thinking:sig-t1', 'tool_use'], ['tool_use']]);
 });
 
-test('thinkingPrefixFingerprint depends only on which earlier tool results are elided', () => {
+test('thinkingPrefixFingerprint (v2) depends on the elided set, the message count and the scope, not on content', () => {
   const a = [{ role: 'user', content: 'x' }, readResult('r1'), readResult('r2')];
   const b = [{ role: 'user', content: 'y' }, readResult('r1', { content: 'other' }), readResult('r2')];
   assert.equal(thinkingPrefixFingerprint(a), thinkingPrefixFingerprint(b));
@@ -1340,6 +1352,23 @@ test('thinkingPrefixFingerprint depends only on which earlier tool results are e
   const elidedSecond = [a[0], a[1], { ...a[2], elided: true }];
   assert.notEqual(thinkingPrefixFingerprint(elidedFirst), thinkingPrefixFingerprint(a));
   assert.notEqual(thinkingPrefixFingerprint(elidedFirst), thinkingPrefixFingerprint(elidedSecond));
-  assert.equal(thinkingPrefixFingerprint(elidedSecond, 2), thinkingPrefixFingerprint(a), 'only results before the turn count');
+  assert.equal(thinkingPrefixFingerprint(elidedSecond, 2), thinkingPrefixFingerprint(a, 2), 'only results before the turn count');
   assert.match(thinkingPrefixFingerprint(a), /^[0-9a-f]{16}$/);
+  // The message count before the turn is part of the value: an insertion shifts it.
+  assert.notEqual(thinkingPrefixFingerprint(a, 2), thinkingPrefixFingerprint(a, 3));
+  assert.equal(thinkingPrefixFingerprint(a), thinkingPrefixFingerprint(a, 3));
+  assert.equal(thinkingPrefixFingerprint(a, 99), thinkingPrefixFingerprint(a, 3), 'end is clamped to the transcript length');
+  // A notice inserted before the turn changes the count before it, hence the value.
+  const withNotice = [...a.slice(0, 1), { role: 'user', content: 'notice' }, ...a.slice(1)];
+  assert.notEqual(thinkingPrefixFingerprint(withNotice), thinkingPrefixFingerprint(a));
+  assert.equal(thinkingPrefixFingerprint(withNotice, 3), thinkingPrefixFingerprint(a, 3), 'same count, same elided set, same value');
+  // The optional scope is part of the value; the default scope is the empty string.
+  assert.notEqual(thinkingPrefixFingerprint(a, 3, 'key-a:0'), thinkingPrefixFingerprint(a, 3, 'key-b:0'));
+  assert.notEqual(thinkingPrefixFingerprint(a, 3, 'key-a:0'), thinkingPrefixFingerprint(a, 3, 'key-a:3'));
+  assert.equal(thinkingPrefixFingerprint(a, 3, ''), thinkingPrefixFingerprint(a));
+  // Exact v2 construction; never equal to the v1 value for the same input.
+  const hash = (text) => createHash('sha256').update(text).digest('hex').slice(0, 16);
+  assert.equal(thinkingPrefixFingerprint(elidedFirst, 3, 's'), hash('offload-thinking-prefix-v2:s:3:1'));
+  assert.notEqual(thinkingPrefixFingerprint(a), hash('offload-thinking-prefix-v1:'));
+  assert.notEqual(thinkingPrefixFingerprint(elidedFirst), hash('offload-thinking-prefix-v1:1'));
 });

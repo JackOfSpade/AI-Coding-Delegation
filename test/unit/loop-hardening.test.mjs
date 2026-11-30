@@ -2347,7 +2347,8 @@ test('finite budgets elide only old provider tool results when the raw reservati
     'only the ninth-oldest older result is eligible when eight older results and the current transaction are protected',
   );
   assert.match(variants[0].messages[1].content, /^\[tool output elided: 70000 chars;/);
-  assert.equal(variants[0].messages[1].elided, undefined, 'the provider projection changes only content, not durable metadata');
+  assert.equal(variants[0].messages[1].elided, true, 'the projection marks its elided clone so a thinking-prefix fingerprint sees it');
+  assert.equal(original[1].elided, undefined, 'the durable message is not marked by a projection');
   for (let index = 1; index < 10; index++) {
     const toolIndex = index * 2 + 1;
     assert.equal(variants[0].messages[toolIndex].content, `result-${index}`, 'the newest eight results stay intact');

@@ -225,3 +225,73 @@ test('safeBudgetSizing keeps a valid no-edit steer record and drops an invalid o
     maxTurns: 162,
   });
 });
+
+test('with a queueNotice-capable loop the wrapper queues the extension notice once and never touches the context', async () => {
+  const calls = [];
+  const loop = { extendTurns: (n) => calls.push(['extend', n]), queueNotice: (text) => calls.push(['queue', text]) };
+  const context = {
+    add: () => assert.fail('a loop with queueNotice must not get an immediate context.add'),
+    flush: async () => assert.fail('a loop with queueNotice must not get an immediate flush'),
+  };
+  let answer = { extraTurns: 5 };
+  const progress = withAutoExtension(
+    async () => answer,
+    () => loop,
+    context,
+    true,
+  );
+  await progress({});
+  assert.deepEqual(calls, [], 'a raise without wrapUp is not announced');
+  answer = { extraTurns: 67, wrapUp: true };
+  assert.deepEqual(await progress({ action: 'provider_request_pending', turn: 134 }), answer);
+  assert.deepEqual(calls, [
+    ['extend', 67],
+    ['queue', autoExtensionNotice(67, true)],
+  ]);
+  calls.length = 0;
+  answer = { extraTurns: 5000, wrapUp: true };
+  await progress({});
+  assert.deepEqual(calls, [], 'an out-of-range increment is ignored');
+});
+
+test('with a queueNotice-capable loop the steer is queued once, malformed returns are ignored, and both notices keep their order', async () => {
+  const calls = [];
+  const loop = { extendTurns: (n) => calls.push(['extend', n]), queueNotice: (text) => calls.push(['queue', text]) };
+  const context = {
+    add: () => assert.fail('no immediate add'),
+    flush: async () => assert.fail('no immediate flush'),
+  };
+  let answer = { steer: 'no-edits', turnsUsed: 20.5, maxTurns: 50 };
+  const progress = withAutoExtension(
+    async () => answer,
+    () => loop,
+    context,
+    false,
+  );
+  await progress({ action: 'provider_request_pending', turn: 20 });
+  assert.deepEqual(calls, [], 'a malformed steer queues nothing');
+  answer = { extraTurns: 67, wrapUp: true, steer: 'no-edits', turnsUsed: 20, maxTurns: 50 };
+  await progress({ action: 'provider_request_pending', turn: 20 });
+  assert.deepEqual(calls, [
+    ['extend', 67],
+    ['queue', autoExtensionNotice(67, false)],
+    ['queue', noEditSteerNotice(20, 50)],
+  ]);
+  calls.length = 0;
+  answer = { steer: 'no-edits', turnsUsed: 21, maxTurns: 50 };
+  await progress({ action: 'provider_request_pending', turn: 21 });
+  assert.deepEqual(calls, [], 'the steer is queued once per wrapper');
+});
+
+test('without a loop the steer falls back to an immediate context.add and flush', async () => {
+  const calls = [];
+  const context = { add: (message) => calls.push(['add', message]), flush: async () => calls.push(['flush']) };
+  const progress = withAutoExtension(
+    async () => ({ steer: 'no-edits', turnsUsed: 20, maxTurns: 50 }),
+    () => undefined,
+    context,
+    false,
+  );
+  await progress({ action: 'provider_request_pending', turn: 20 });
+  assert.deepEqual(calls, [['add', { role: 'user', content: noEditSteerNotice(20, 50) }], ['flush']]);
+});

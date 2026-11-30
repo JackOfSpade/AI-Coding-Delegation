@@ -125,19 +125,31 @@ export const noEditSteerNotice = (turnsUsed, maxTurns) =>
 /**
  * Wrap a worker's progress callback so a one-time turn extension the manager
  * made durable is applied to the live loop and announced to the worker, and so
- * the manager's one-time "no edits yet" steer reaches the worker's context. Both
- * notices are queued after the event's own request was built, so the worker
- * reads them on its next turn; each is applied at most once per wrapper.
+ * the manager's one-time "no edits yet" steer reaches the worker's context. The
+ * progress event fires after the turn's request was built and before its
+ * response is stored, so writing a notice into the context now would put it
+ * before an assistant turn that never saw it (breaking replayed thinking
+ * signatures). Both notices are therefore handed to loop.queueNotice, which adds
+ * them after that turn's tool results, immediately before the next request. Only
+ * a loop without queueNotice gets the immediate context.add fallback. Each is
+ * applied at most once per wrapper.
  */
 export const withAutoExtension = (progress, getLoop, context, serverVerifier) => {
   let steered = false;
+  const deliver = async (loop, text) => {
+    if (typeof loop?.queueNotice === 'function') {
+      loop.queueNotice(text);
+      return;
+    }
+    context.add({ role: 'user', content: text });
+    await context.flush();
+  };
   return async (event) => {
     const raised = await progress(event);
     const loop = getLoop();
     if (loop && raised?.wrapUp === true && Number.isSafeInteger(raised.extraTurns) && raised.extraTurns > 0 && raised.extraTurns <= 1000) {
       loop.extendTurns(raised.extraTurns);
-      context.add({ role: 'user', content: autoExtensionNotice(raised.extraTurns, serverVerifier) });
-      await context.flush();
+      await deliver(loop, autoExtensionNotice(raised.extraTurns, serverVerifier));
     }
     // Independent of the extension: the manager records the steer once per
     // round, and this guard keeps a repeated or malformed return from queuing
@@ -151,8 +163,7 @@ export const withAutoExtension = (progress, getLoop, context, serverVerifier) =>
       raised.maxTurns > 0
     ) {
       steered = true;
-      context.add({ role: 'user', content: noEditSteerNotice(raised.turnsUsed, raised.maxTurns) });
-      await context.flush();
+      await deliver(loop, noEditSteerNotice(raised.turnsUsed, raised.maxTurns));
     }
     return raised;
   };

@@ -27,6 +27,7 @@ import {
   hasAnthropicThinking,
   thinkingPrefixFingerprint,
   validAnthropicContent,
+  validThinkingPrefix,
 } from '../anthropic-content.mjs';
 import { cloneOpenAIReasoning, validOpenAIReasoning } from '../openai-reasoning.mjs';
 import { plainObject } from '../plain-object.mjs';
@@ -578,6 +579,16 @@ export class AgentLoop {
     if (!Number.isSafeInteger(extra) || extra < 1) return;
     this.maxTurns = Math.min(1000, this.maxTurns + extra);
   }
+  #pendingNotices = [];
+  /**
+   * Queue a user-role notice. It is added to the context, in order, right
+   * before the next turn's request snapshot, i.e. after the previous assistant
+   * turn and its tool results, never ahead of a response that did not see it.
+   */
+  queueNotice(text) {
+    if (typeof text !== 'string' || text.length === 0) throw new TypeError('notice must be a non-empty string');
+    this.#pendingNotices.push(text);
+  }
 
   async run({ system, task, messages } = {}) {
     if (messages !== undefined && !Array.isArray(messages)) throw new TypeError('messages must be an array');
@@ -820,6 +831,8 @@ export class AgentLoop {
           usageRecords = 0,
           toolCallRecords = 0,
           anthropicContentRecords = 0,
+          providerThinkingPrefix,
+          thinkingReplayDropped = false,
           openaiReasoningRecords = 0,
           truncatedToolCall,
           unauthorizedResponseModel,
@@ -853,6 +866,12 @@ export class AgentLoop {
           this.context.add({ role: 'user', content: REPORT_FINISH_MESSAGE });
           await this.context.flush();
           await this.progress?.({ turn, action: 'report_budget_finalize' });
+        }
+        if (this.#pendingNotices.length > 0) {
+          // Notices queued during the previous turn land after that turn's
+          // tool results and before the request that can first see them.
+          for (const text of this.#pendingNotices.splice(0)) this.context.add({ role: 'user', content: text });
+          await this.context.flush();
         }
         const rawMessagesForTurn = this.context.snapshot();
         let messagesForTurn = rawMessagesForTurn;
@@ -1093,6 +1112,8 @@ export class AgentLoop {
               (event.reasoning !== undefined && event.reasoning !== null && typeof event.reasoning !== 'string') ||
               (event.anthropicContent !== undefined && !validAnthropicContent(event.anthropicContent)) ||
               (event.openaiReasoning !== undefined && !validOpenAIReasoning(event.openaiReasoning)) ||
+              (event.thinkingPrefix !== undefined && !validThinkingPrefix(event.thinkingPrefix)) ||
+              (event.thinkingReplayDropped !== undefined && typeof event.thinkingReplayDropped !== 'boolean') ||
               (event.model !== undefined && !validMetadata(event.model)) ||
               (event.modelConflict !== undefined && typeof event.modelConflict !== 'boolean') ||
               (event.providerFinishReason !== undefined && !PROVIDER_FINISH_REASONS.has(event.providerFinishReason)) ||
@@ -1137,6 +1158,8 @@ export class AgentLoop {
               if (anthropicContentRecords > 1) throw new Error('Provider yielded multiple Anthropic replay records');
               anthropicContent = cloneAnthropicContent(event.anthropicContent);
             }
+            if (event.thinkingPrefix !== undefined) providerThinkingPrefix = event.thinkingPrefix;
+            if (event.thinkingReplayDropped === true) thinkingReplayDropped = true;
             if (event.openaiReasoning !== undefined) {
               openaiReasoningRecords++;
               if (openaiReasoningRecords > 1) throw new Error('Provider yielded multiple OpenAI reasoning records');
@@ -1190,6 +1213,7 @@ export class AgentLoop {
               await this.progress?.({ turn, usage: totalUsage, costUsd: this.meter.usd, action: 'provider_usage' });
             }
           }
+          if (thinkingReplayDropped) await this.progress?.({ turn, action: 'provider_thinking_replay_dropped' });
         } catch (error) {
           if (this.signal?.aborted) return outcome(stopped(), turn - 1);
           if (deadline.signal.aborted) return outcome('TIMEOUT', turn - 1, { error: 'Agent wall clock deadline exceeded' });
@@ -1305,7 +1329,8 @@ export class AgentLoop {
           assistant.anthropic_content = anthropicContent;
           // Record which earlier tool results this request carried elided, so a
           // later replay can tell whether the thinking signature's prefix still holds.
-          if (hasAnthropicThinking(anthropicContent)) assistant.thinking_prefix = thinkingPrefixFingerprint(messagesForTurn);
+          if (hasAnthropicThinking(anthropicContent))
+            assistant.thinking_prefix = providerThinkingPrefix ?? thinkingPrefixFingerprint(messagesForTurn);
         }
         // Encrypted OpenAI reasoning items carry no tool ids; the Responses
         // adapter replays them ahead of this message's function calls.
