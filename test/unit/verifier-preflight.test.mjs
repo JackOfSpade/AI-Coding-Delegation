@@ -1468,7 +1468,8 @@ test('a suite with a test that does not reach the ps probe keeps only the warnin
   assert.equal(result.blocking, undefined);
   assert.deepEqual(
     result.warnings.map(({ code, path }) => `${code}:${path}`),
-    ['child-process:lib/store.mjs', 'process-inspection:lib/store.mjs'],
+    // The one reaching test makes the suite a process-inspection-tests warning, never a blocker.
+    ['child-process:lib/store.mjs', 'process-inspection:lib/store.mjs', 'process-inspection-tests:test/lease.test.mjs'],
   );
 });
 
@@ -1715,4 +1716,139 @@ test('a function header with destructured default parameters still names the fun
   assert.deepEqual(result.blocking, [
     { code: 'process-inspection-suite', path: 'test/open.test.mjs', probe: 'lib/store.mjs', probeLine: 3, tests: 2 },
   ]);
+});
+
+// A ps probe reached through a barrel re-export by only some tests of a suite.
+const PARTIAL_COMMAND = 'node scripts/test-runner.js partial.js all.js none.js';
+const PARTIAL_STORE = `import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
+const execFileAsync = promisify(execFile);
+export async function acquireLease(root) {
+  return processStartIdentity(process.pid);
+}
+export function plainValue() {
+  return 1;
+}
+async function processStartIdentity(pid) {
+  return darwinStartIdentity(pid);
+}
+async function darwinStartIdentity(pid) {
+  const { stdout } = await execFileAsync('/bin/ps', ['-o', 'lstart=', '-p', String(pid)]);
+  return stdout;
+}
+`;
+const partialSuite = (calls) =>
+  `import { ${[...new Set(calls)].join(', ')} } from '../test-dependencies.js';\nexport default [\n${calls
+    .map((call, index) => `  { name: 't${index}', run: async () => { await ${call}(${index}); } },\n`)
+    .join('')}];\n`;
+function partialFixture(t, { barrel = "export { acquireLease, plainValue } from '../apps/store.js';\n", leased = 'acquireLease' } = {}) {
+  const { root, write } = fixture(t);
+  write('apps/store.js', PARTIAL_STORE);
+  write('scripts/test-dependencies.js', barrel);
+  write(
+    'scripts/test-runner.js',
+    "import partial from './tests/partial.js';\nimport all from './tests/all.js';\nimport none from './tests/none.js';\nfor (const test of [...partial, ...all, ...none]) await test.run();\n",
+  );
+  write('scripts/tests/partial.js', partialSuite([leased, 'plainValue', leased, 'plainValue']));
+  write('scripts/tests/all.js', partialSuite([leased, leased]));
+  write('scripts/tests/none.js', partialSuite(['plainValue', 'plainValue']));
+  return { root, write };
+}
+
+test('a ps probe reached by some tests of a suite through a barrel is a process-inspection-tests warning, not a blocker', (t) => {
+  const { root } = partialFixture(t);
+  const result = preflightVerifier({ repoPath: root, testCommand: PARTIAL_COMMAND });
+  assert.deepEqual(
+    result.warnings.filter((warning) => warning.code === 'process-inspection-tests'),
+    [
+      {
+        code: 'process-inspection-tests',
+        path: 'scripts/tests/partial.js',
+        probe: 'apps/store.js',
+        probeLine: 14,
+        tests: 2,
+        of: 4,
+        testFiles: ['scripts/tests/partial.js'],
+      },
+    ],
+  );
+  // The suite whose every test reaches the probe still blocks, and only it.
+  assert.deepEqual(result.blocking, [
+    { code: 'process-inspection-suite', path: 'scripts/tests/all.js', probe: 'apps/store.js', probeLine: 14, tests: 2 },
+  ]);
+  const lines = verifierPreflightLines(result);
+  assert.ok(
+    lines.includes(
+      'verifier warning: scripts/tests/partial.js: 2 of 4 test(s) reach the ps process-identity probe at apps/store.js:14; the verifier sandbox denies exec of /bin/ps (spawn EPERM), so those tests will fail there — drop the suite from testCommand and run it in the primary',
+    ),
+    lines.join('\n'),
+  );
+});
+
+test('the process-inspection-tests warning stands alone when no suite has every test reaching the probe', (t) => {
+  const { root } = partialFixture(t);
+  const result = preflightVerifier({ repoPath: root, testCommand: 'node scripts/test-runner.js partial.js none.js' });
+  assert.equal(result.blocking, undefined);
+  assert.equal(result.status, 'warning');
+  assert.deepEqual(
+    result.warnings.filter((warning) => warning.code === 'process-inspection-tests').map(({ path, tests, of }) => ({ path, tests, of })),
+    [{ path: 'scripts/tests/partial.js', tests: 2, of: 4 }],
+  );
+  // A suite no test of which reaches the probe gets neither a blocker nor a tests warning.
+  const none = preflightVerifier({ repoPath: root, testCommand: 'node scripts/test-runner.js none.js' });
+  assert.equal(none.blocking, undefined);
+  assert.deepEqual(
+    none.warnings.filter((warning) => warning.code === 'process-inspection-tests'),
+    [],
+  );
+});
+
+test('a barrel that renames a re-export still carries the ps probe reach to the tests that call it', (t) => {
+  const { root } = partialFixture(t, {
+    barrel: "export { acquireLease as takeLease, plainValue } from '../apps/store.js';\n",
+    leased: 'takeLease',
+  });
+  const result = preflightVerifier({ repoPath: root, testCommand: 'node scripts/test-runner.js partial.js none.js' });
+  assert.deepEqual(
+    result.warnings.filter((warning) => warning.code === 'process-inspection-tests').map(({ path, tests, of }) => ({ path, tests, of })),
+    [{ path: 'scripts/tests/partial.js', tests: 2, of: 4 }],
+  );
+});
+
+test('narrowTestCommand drops one bare-name argument of a runner script and never the runner', (t) => {
+  const { root } = runnerFixture(t);
+  assert.deepEqual(narrowTestCommand({ repoPath: root, testCommand: `${RUNNER} a.js b.js`, files: ['scripts/tests/a.js'] }), {
+    command: `${RUNNER} b.js`,
+    drop: ['scripts/tests/a.js'],
+  });
+  // An argument written as a path is matched too.
+  assert.deepEqual(narrowTestCommand({ repoPath: root, testCommand: `${RUNNER} scripts/tests/a.js b.js`, files: ['scripts/tests/a.js'] }), {
+    command: `${RUNNER} b.js`,
+    drop: ['scripts/tests/a.js'],
+  });
+});
+
+test('narrowTestCommand maps a helper reached only through a selected suite to that suite', (t) => {
+  const { root, write } = runnerFixture(t);
+  write('scripts/tests/a.js', "import './shared.js';\nexport default [];");
+  write('scripts/tests/shared.js', 'export const shared = 1;');
+  assert.deepEqual(narrowTestCommand({ repoPath: root, testCommand: `${RUNNER} a.js b.js`, files: ['scripts/tests/shared.js'] }), {
+    command: `${RUNNER} b.js`,
+    drop: ['scripts/tests/a.js'],
+  });
+});
+
+test('narrowTestCommand returns the reason when every runner file argument would be dropped', (t) => {
+  const { root } = runnerFixture(t);
+  const narrowed = narrowTestCommand({
+    repoPath: root,
+    testCommand: `${RUNNER} a.js b.js`,
+    files: ['scripts/tests/a.js', 'scripts/tests/b.js'],
+  });
+  assert.equal(narrowed.command, undefined);
+  assert.equal(
+    narrowed.reason,
+    'scripts/test-runner.js would get none of its test-file arguments and could then run every suite it loads; drop the suites by hand',
+  );
+  assert.deepEqual(narrowed.drop, ['scripts/tests/a.js', 'scripts/tests/b.js']);
 });

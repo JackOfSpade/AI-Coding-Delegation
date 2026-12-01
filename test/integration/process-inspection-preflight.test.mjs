@@ -117,3 +117,43 @@ test('a suite whose every test reaches a ps probe refuses the start before any j
     cleanup(h.repo);
   }
 });
+
+test('a partial-reach ps probe drops only that suite from a runner command at start', async () => {
+  const h = await harness();
+  try {
+    write(join(h.repo, 'apps/store.js'), STORE);
+    write(join(h.repo, 'scripts/test-dependencies.js'), "export { acquireMutationLease, plainValue } from '../apps/store.js';\n");
+    write(
+      join(h.repo, 'scripts/tests/patches.js'),
+      "import { acquireMutationLease, plainValue } from '../test-dependencies.js';\nexport default [\n  { name: 'a', run: async () => { await acquireMutationLease(1); } },\n  { name: 'b', run: async () => { plainValue(); } },\n  { name: 'c', run: async () => { await acquireMutationLease(3); } },\n];\n",
+    );
+    write(join(h.repo, 'scripts/tests/writes.js'), "export default [{ name: 'w', run: async () => {} }];\n");
+    write(join(h.repo, 'scripts/tests/diagnostics.js'), "export default [{ name: 'd', run: async () => {} }];\n");
+    write(
+      join(h.repo, 'scripts/test-runner.js'),
+      "import patches from './tests/patches.js';\nimport writes from './tests/writes.js';\nimport diagnostics from './tests/diagnostics.js';\nconst wanted = process.argv.slice(2);\nconst suites = { 'patches.js': patches, 'writes.js': writes, 'diagnostics.js': diagnostics };\nfor (const name of wanted) for (const test of suites[name]) await test.run();\n",
+    );
+    const started = await h.manager.start(
+      {
+        repoPath: h.repo,
+        task: 'w',
+        ownedPaths: ['src/**'],
+        testCommand: 'node scripts/test-runner.js writes.js patches.js diagnostics.js',
+      },
+      { launch: false },
+    );
+    const preflight = started.verifierPreflight;
+    assert.equal(preflight.status, 'warning');
+    assert.equal(preflight.counts.blocking, 0);
+    const finding = preflight.findings.find((entry) => entry.code === 'process-inspection-tests');
+    assert.equal(finding.path, 'scripts/tests/patches.js');
+    assert.equal(finding.probe, 'apps/store.js');
+    assert.equal(finding.tests, 2);
+    assert.equal(finding.of, 3);
+    assert.deepEqual(preflight.drop, ['scripts/tests/patches.js']);
+    assert.equal(preflight.suggestedTestCommand, 'node scripts/test-runner.js writes.js diagnostics.js');
+    await h.manager.cancel(started.jobId);
+  } finally {
+    cleanup(h.repo);
+  }
+});

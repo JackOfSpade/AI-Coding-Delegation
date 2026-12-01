@@ -116,6 +116,8 @@ test('MCP lists exact tools, initializes, pings and dispatches', async () => {
     codeShapedHeaderValues: true,
     pycacheVerifier: true,
     thinkingReplayRetry: true,
+    processInspectionTestsWarning: true,
+    runnerArgumentNarrowing: true,
   });
   assert.ok(
     values.some((value) => value.id === null && value.result?.tools),
@@ -1747,6 +1749,8 @@ test('the skill names exactly the capabilities, tools, parameters and CLI flags 
     'the gate fetches the digest for the jobs it started',
   );
   assert.ok(gate.includes('Maintainer prompt (paste into the Claude Code session that maintains Offload)'));
+  // The heading stays outside the fence, so the copy button copies only the prompt.
+  assert.match(gate, /keep that heading line outside the fence/);
   assert.ok(gate.includes('`Offload retrospective: nothing to improve`'));
   assert.match(gate, /never edit the Offload repo, config or skill because of it/);
   assert.ok(gate.indexOf('Offload retrospective') < gate.indexOf('`Offload: N jobs`'), 'the routing line stays last');

@@ -1160,10 +1160,10 @@ function scanVerifier({ repoPath, testCommand, denyRead = [], writeScope, ownedP
     };
     const own = analyze(suite);
     const text = cache.get(suite);
-    if (!own || typeof text !== 'string') return 0;
+    if (!own || typeof text !== 'string') return { count: 0, of: 0 };
     // A runner never makes a suite wide: it is not part of the suite's closure.
     const files = [...reachable(suite)].filter((file) => !runnerFiles.has(file) && analyze(file));
-    if (!files.includes(suite)) return 0;
+    if (!files.includes(suite)) return { count: 0, of: 0 };
     // The names each file defines that reach the probe. Within a file the
     // match is by name; across files only an import binding (bare call) or a
     // distinctive member name carries it, and nothing the suite defines leaves it.
@@ -1194,6 +1194,20 @@ function scanVerifier({ repoPath, testCommand, denyRead = [], writeScope, ownedP
     let wide = probe.moduleScope;
     for (let changed = true; changed;) {
       changed = false;
+      // A barrel that renames a re-export (`export { a as b } from './x'`)
+      // carries the reach under the new name.
+      for (const file of files) {
+        if (file === suite) continue;
+        for (const [local, imported] of bound(file))
+          if (
+            local !== imported &&
+            !reach.get(file).has(local) &&
+            files.some((other) => other !== file && reach.get(other).has(imported))
+          ) {
+            reach.get(file).add(local);
+            changed = true;
+          }
+      }
       for (const file of files)
         for (const call of analyze(file).calls) {
           if (!reaches(file, call)) continue;
@@ -1207,13 +1221,16 @@ function scanVerifier({ repoPath, testCommand, denyRead = [], writeScope, ownedP
     }
     const callTests = suiteCallSpans(text, TEST_CALL);
     const tests = (callTests.length ? callTests : suiteObjectTests(text)).filter((span) => !span.guarded);
-    if (!tests.length) return 0;
+    if (!tests.length) return { count: 0, of: 0 };
     const hooks = suiteCallSpans(text, HOOK_CALL);
     const reaching = own.calls.filter((call) => reaches(suite, call));
     const within = (span) => reaching.some((call) => call.index >= span.start && call.index <= span.end);
-    return wide || hooks.some(within) || tests.every(within) ? tests.length : 0;
+    // A module-scope probe or a hook runs for every test of the suite.
+    return { count: wide || hooks.some(within) ? tests.length : tests.filter(within).length, of: tests.length };
   };
   const flaggedSuites = new Set();
+  const warnedSuites = new Set();
+  const pendingTestWarnings = [];
   for (const warning of [...warnings]) {
     if (warning.code !== 'process-inspection' || warning.path === 'testCommand') continue;
     const probe = psProbe(cache.get(warning.path), warning.path, analyze(warning.path));
@@ -1222,12 +1239,27 @@ function scanVerifier({ repoPath, testCommand, denyRead = [], writeScope, ownedP
       if (suite === warning.path || flaggedSuites.has(suite) || runnerFiles.has(suite) || !TEST_CODE.test(suite) || suite.endsWith('.py'))
         continue;
       if (!reachable(suite).has(warning.path)) continue;
-      const tests = psSuiteTests(suite, probe, warning.path);
-      if (!tests) continue;
-      flaggedSuites.add(suite);
-      blocking.push({ code: 'process-inspection-suite', path: suite, probe: warning.path, probeLine: probe.line, tests });
+      const { count, of } = psSuiteTests(suite, probe, warning.path);
+      if (!count) continue;
+      if (count === of) {
+        flaggedSuites.add(suite);
+        blocking.push({ code: 'process-inspection-suite', path: suite, probe: warning.path, probeLine: probe.line, tests: count });
+      } else if (!warnedSuites.has(suite)) {
+        warnedSuites.add(suite);
+        pendingTestWarnings.push({
+          code: 'process-inspection-tests',
+          path: suite,
+          probe: warning.path,
+          probeLine: probe.line,
+          tests: count,
+          of,
+          testFiles: [suite],
+        });
+      }
     }
   }
+  // A suite that also has a blocker needs no second report.
+  for (const warning of pendingTestWarnings) if (!flaggedSuites.has(warning.path)) warnings.push(warning);
   // Not certain to be denied, so never refused; scoping treats them like the rest.
   let uncertain = uncertainFound;
   let advisory = [];
@@ -1328,7 +1360,19 @@ function scanVerifier({ repoPath, testCommand, denyRead = [], writeScope, ownedP
       : {}),
     note: 'Static advisory; dynamic imports, runner configuration and external packages are not fully analyzed. No test was run.',
   };
-  return { result, words: words0, named, testFilesFor, read };
+  // The suites a runner given file arguments runs because of `file`: the ones
+  // its arguments select that are `file` or import it. Empty for a plain file.
+  const selectedSuitesFor = (runner, file) =>
+    [...(edges.get(runner) ?? [])].filter((suite) => selectedSuites.has(suite) && reachable(suite).has(file)).sort();
+  // The suites one argument of a runner script selects (by path or bare name).
+  const argumentSuites = (runner, operand) => {
+    const wanted = posix.normalize(operand);
+    return [...(edges.get(runner) ?? [])].filter(
+      (suite) => selectedSuites.has(suite) && (suite === wanted || suite.endsWith(`/${wanted}`)),
+    );
+  };
+  const runnerPaths = new Set(runners.filter((entry) => entry.operands.length).map((entry) => entry.path));
+  return { result, words: words0, named, testFilesFor, read, runnerPaths, selectedSuitesFor, argumentSuites };
 }
 
 /** The public static preflight of a testCommand (undefined without one). Pass
@@ -1824,7 +1868,7 @@ function testNameExclusionFor(text, testName) {
 }
 
 /** Rewrite one command text so it no longer runs `drop` (named test files). */
-function narrowCommandText(text, words0, drop) {
+function narrowCommandText(text, words0, drop, argumentSuites = () => []) {
   const edits = [];
   const handled = new Set();
   for (const { words, spans, matched, script } of words0) {
@@ -1837,7 +1881,13 @@ function narrowCommandText(text, words0, drop) {
       runnerFiles = 0,
       runnerDropped = 0;
     for (const [index, files] of matched.entries()) {
-      const tests = [...files].filter((file) => TEST_CODE.test(file));
+      // A runner script's file argument (a path or bare name) stands for the
+      // suites it selects: the argument goes when every one of them is dropped.
+      const selects =
+        scriptAt >= 0 && index > scriptAt && !words[index].startsWith('-') && TEST_CODE.test(words[index])
+          ? argumentSuites(posix.normalize(words[scriptAt]), words[index])
+          : [];
+      const tests = selects.length ? selects : [...files].filter((file) => TEST_CODE.test(file));
       if (!tests.length) continue;
       named++;
       if (scriptAt >= 0 && index > scriptAt) runnerFiles++;
@@ -1846,7 +1896,14 @@ function narrowCommandText(text, words0, drop) {
         kept++;
         continue;
       }
-      if (tests.length === 1 && tests[0] === words[index].replace(/^\.\//, '')) {
+      if (selects.length && dropped.length === tests.length) {
+        runnerDropped++;
+        edits.push({ span: spans[index], text: '' });
+      } else if (selects.length) {
+        // Part of what the argument selects stays: leave it for the caller to explain.
+        kept++;
+        continue;
+      } else if (tests.length === 1 && tests[0] === words[index].replace(/^\.\//, '')) {
         // A preload (`--import x.mjs`) would leave its option without a value.
         if (interpreter(words) && (scriptAt < 0 || index < scriptAt) && VALUE_FLAGS.has(words[index - 1]))
           return {
@@ -1903,7 +1960,12 @@ export function narrowTestCommand({ repoPath, testCommand, denyRead = [], files 
   if (!testCommand || !files.length) return undefined;
   const scan = scanVerifier({ repoPath, testCommand, denyRead });
   const drop = new Set();
-  for (const file of files) for (const test of scan.named.has(file) ? [file] : scan.testFilesFor(file)) drop.add(test);
+  for (const file of files) {
+    // A suite a runner script's file argument selects (or a helper only those
+    // suites import) is dropped as that suite, never as the runner.
+    const bySuite = scan.named.has(file) ? [] : [...scan.runnerPaths].flatMap((runner) => scan.selectedSuitesFor(runner, file));
+    for (const test of bySuite.length ? bySuite : scan.named.has(file) ? [file] : scan.testFilesFor(file)) drop.add(test);
+  }
   if (!drop.size)
     return {
       reason: files.some((file) => scan.result.resolvedFiles.includes(file))
@@ -1912,7 +1974,7 @@ export function narrowTestCommand({ repoPath, testCommand, denyRead = [], files 
       drop: [],
     };
   const dropList = [...drop].sort().slice(0, 24);
-  const direct = narrowCommandText(testCommand, scan.words, drop);
+  const direct = narrowCommandText(testCommand, scan.words, drop, scan.argumentSuites);
   if (direct.reason) return { reason: direct.reason, drop: dropList };
   let command = direct.command;
   const left = [...drop].filter((file) => !direct.handled.has(file));
@@ -2156,11 +2218,12 @@ export function verifierPreflightLines(value, { lean = false } = {}) {
         ]
       : []),
     ...value.warnings
-      .filter((w) => advice[w?.code] && typeof w.path === 'string')
+      .filter((w) => (advice[w?.code] || w?.code === 'process-inspection-tests') && typeof w.path === 'string')
       .slice(0, limit)
-      .map(
-        (w) =>
-          `verifier warning: ${w.path}: ${advice[w.code]}${w.unreached ? ' (not refused: no suite calls the function that opens it)' : ''}${w.testFiles?.length ? `; reached by ${w.testFiles.join(', ')}` : ''}`,
+      .map((w) =>
+        w.code === 'process-inspection-tests'
+          ? `verifier warning: ${w.path}: ${w.tests} of ${w.of} test(s) reach the ps process-identity probe at ${w.probe}:${w.probeLine}; the verifier sandbox denies exec of /bin/ps (spawn EPERM), so those tests will fail there — drop the suite from testCommand and run it in the primary`
+          : `verifier warning: ${w.path}: ${advice[w.code]}${w.unreached ? ' (not refused: no suite calls the function that opens it)' : ''}${w.testFiles?.length ? `; reached by ${w.testFiles.join(', ')}` : ''}`,
       ),
     lean && value.warnings.length > limit && `verifier warning: ${value.warnings.length - limit} more (detail "full" lists them)`,
   ].filter(Boolean);
@@ -2194,10 +2257,11 @@ export function compactVerifierPreflight(value) {
     ...list('blocking').map((finding) => ({ severity: 'blocking', ...findingView(finding) })),
     ...list('advisory').map((finding) => ({ severity: 'advisory', ...findingView(finding) })),
     ...list('uncertain').map((finding) => ({ severity: 'uncertain', ...findingView(finding) })),
-    ...list('warnings').map(({ code, path, testFiles, unreached }) => ({
+    ...list('warnings').map(({ code, path, testFiles, unreached, probe, probeLine, tests, of }) => ({
       severity: 'warning',
       code,
       path,
+      ...(code === 'process-inspection-tests' ? { probe, probeLine, tests, of } : {}),
       ...(unreached ? { unreached: true } : {}),
       ...(Array.isArray(testFiles) && testFiles.length ? { testFiles: testFiles.slice(0, 8) } : {}),
     })),

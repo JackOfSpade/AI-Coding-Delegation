@@ -2023,10 +2023,13 @@ export class JobManager {
       // With nothing blocking and no earlier failure, a warning on a file the
       // command reaches still names a suite worth dropping (a listener the
       // sandbox denies, say): the suites that reach it, else its own path.
+      // Suites with a process-inspection-tests warning are certain to fail
+      // (spawn EPERM), so they alone are dropped when any such warning exists.
+      const certainWarnings = (verifierPreflight?.warnings ?? []).filter((warning) => warning.code === 'process-inspection-tests');
       const warningFiles =
         blockingFiles.length || failureFiles.length
           ? []
-          : (verifierPreflight?.warnings ?? []).flatMap((warning) =>
+          : (certainWarnings.length ? certainWarnings : (verifierPreflight?.warnings ?? [])).flatMap((warning) =>
               warning.path === 'testCommand' ? [] : warning.testFiles?.length ? warning.testFiles : [warning.path],
             );
       const drop = [...new Set([...blockingFiles, ...failureFiles, ...warningFiles])];

@@ -74,6 +74,8 @@ export const RUNTIME_CAPABILITIES = Object.freeze({
   codeShapedHeaderValues: true,
   pycacheVerifier: true,
   thinkingReplayRetry: true,
+  processInspectionTestsWarning: true,
+  runnerArgumentNarrowing: true,
 });
 
 const moduleDirectory = dirname(fileURLToPath(import.meta.url));
