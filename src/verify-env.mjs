@@ -14,6 +14,8 @@ const ENVIRONMENT_KINDS = new Set([
   'git-config-denied',
   'git-metadata-denied',
   'native-module-crash',
+  // Python (py_compile, compileall, an import) tried to write __pycache__ bytecode the sandbox denies.
+  'pycache-denied',
   // A test bound a local TCP port and the verifier sandbox denied the bind.
   'loopback-denied',
   // Set by the baseline-diff verifier, never by the classifier below: the same
@@ -133,6 +135,16 @@ function permissionPath(line) {
   return diagnosticPath(line);
 }
 
+// Python names the denied target relative to the cwd (`[Errno 1] Operation not
+// permitted: 'tools/scene3d/__pycache__'`), which diagnosticPath (absolute only)
+// drops. Only a path with a `__pycache__` segment is returned here.
+const PYCACHE_SEGMENT = /(?:^|[/\\])__pycache__(?:[/\\]|$)/;
+function pycachePath(line) {
+  for (const quoted of line.matchAll(/(['"\x60])([^\r\n]*?)\1/g)) if (PYCACHE_SEGMENT.test(quoted[2])) return quoted[2].trim();
+  for (const bare of line.matchAll(/[^\s'"\x60:(),]+/g)) if (PYCACHE_SEGMENT.test(bare[0])) return bare[0];
+  return undefined;
+}
+
 function diagnosticPath(text) {
   const quoted = text.match(/(['"\x60])((?:[A-Za-z]:[/\\]|\\\\|\/)[^\r\n]*?)\1/);
   const bare = quoted ? undefined : text.match(/(?:^|[\s:(])((?:[A-Za-z]:[/\\]|\\\\|\/)[^'"\x60\r\n,]+)/);
@@ -239,6 +251,21 @@ export function classifyVerifierEnvironment(verify, { workspacePath, writeScope 
   if (NO_EXECUTABLE.test(text))
     return { kind: 'command-not-found', detail: 'executable could not be determined (npx/npm without network)' };
   if (result.code === 127) return { kind: 'command-not-found', detail: 'verifier exited 127 (command not found)' };
+
+  // A denied __pycache__ write is never the worker's deliverable and is the
+  // actionable denial even if another permission line printed first.
+  // A pytest run only warns about an unwritable bytecode or cache path and carries on, so
+  // that stays a tool-cache warning (below) rather than an environment failure.
+  const pytestRun = /\bpytest\b/.test(testCommand);
+  for (const line of assertionFailure || pytestRun ? [] : text.split(/\r?\n/)) {
+    if (!PERMISSION.test(line)) continue;
+    const bytecode = pycachePath(line);
+    if (bytecode)
+      return {
+        kind: 'pycache-denied',
+        detail: `Python wrote bytecode to ${clip(bytecode)}, but the verifier sandbox denies __pycache__ writes; use a non-writing parse check (ast.parse) or set PYTHONPYCACHEPREFIX to a directory under $TMPDIR in testCommand (PYTHONDONTWRITEBYTECODE and -B do not stop py_compile/compileall)`,
+      };
+  }
 
   // Every permission line is read: the actionable temp-dir denial must not be
   // lost to whichever other denial happens to print first.

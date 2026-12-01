@@ -114,6 +114,7 @@ test('MCP lists exact tools, initializes, pings and dispatches', async () => {
     preexistingApplyCommand: true,
     observedTurnExtension: true,
     codeShapedHeaderValues: true,
+    pycacheVerifier: true,
     thinkingReplayRetry: true,
   });
   assert.ok(

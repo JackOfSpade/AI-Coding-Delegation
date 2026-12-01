@@ -1314,6 +1314,57 @@ test('vite build without a loader flag warns about the read-only node_modules/.v
   }
 });
 
+test('py_compile and compileall in testCommand warn that they write __pycache__ the verifier denies', (t) => {
+  const { root, write } = fixture(t);
+  write('package.json', JSON.stringify({ scripts: { check: 'python -m py_compile a.py' } }));
+  for (const command of [
+    '/x/.venv/bin/python -m py_compile tools/a.py tools/b.py',
+    'python3 -m compileall -q src',
+    `python -c "import py_compile; py_compile.compile('a.py')"`,
+    'npm run check',
+    // PYTHONDONTWRITEBYTECODE and -B only affect import-time writes, not py_compile/compileall.
+    'PYTHONDONTWRITEBYTECODE=1 python -m py_compile a.py',
+    'python -B -m py_compile a.py',
+    'python -I -X foo -m py_compile a.py',
+  ]) {
+    const result = preflightVerifier({ repoPath: root, testCommand: command });
+    assert.deepEqual(result.warnings, [{ code: 'python-bytecode-write', path: 'testCommand' }], command);
+    assert.equal(result.status, 'warning', command);
+    const lines = verifierPreflightLines(result);
+    assert.ok(
+      lines.some((line) => line.startsWith('verifier warning: testCommand: py_compile/compileall write __pycache__')),
+      command,
+    );
+    assert.ok(
+      lines.some((line) => line.includes('ast.parse(open(p).read(), p)')),
+      command,
+    );
+  }
+});
+
+test('python bytecode checks that do not write __pycache__ never warn', (t) => {
+  const { root } = fixture(t);
+  for (const command of [
+    'env PYTHONPYCACHEPREFIX=/x/cache python -m compileall src',
+    'python -X pycache_prefix=/x/cache -m py_compile a.py',
+    'python -B -X pycache_prefix=/x/cache -m compileall src',
+    `python -c "import ast; ast.parse(open('a.py').read())"`,
+    'python -m pytest tests',
+  ]) {
+    const result = preflightVerifier({ repoPath: root, testCommand: command });
+    assert.equal(
+      result.warnings.some((warning) => warning.code === 'python-bytecode-write'),
+      false,
+      command,
+    );
+  }
+  // An empty pycache prefix redirects nothing.
+  for (const command of ['PYTHONPYCACHEPREFIX= python -m py_compile a.py', 'python -X pycache_prefix= -m py_compile a.py']) {
+    const result = preflightVerifier({ repoPath: root, testCommand: command });
+    assert.deepEqual(result.warnings, [{ code: 'python-bytecode-write', path: 'testCommand' }], command);
+  }
+});
+
 test('vite build with a safe loader, vitest and vite preview never warn about the config loader', (t) => {
   const { root } = fixture(t);
   for (const command of ['vite build --configLoader runner', 'vite build --configLoader=native', 'vitest run', 'vite preview']) {
@@ -1447,6 +1498,55 @@ test('a generic child-process call without a ps probe is never a suite blocker',
   assert.equal(result.status, 'warning');
   assert.equal(result.blocking, undefined);
   assert.deepEqual(result.warnings, [{ code: 'child-process', path: 'lib/store.mjs', testFiles: ['test/lease.test.mjs'] }]);
+});
+
+const psCallStore = (write, head, body) => {
+  write('lib/store.mjs', `${head}export async function acquireMutationLease(match, text) {\n  ${body}\n}\n`);
+  write('lib/index.mjs', "export * from './store.mjs';\n");
+};
+const psSuite = (write) => write('test/lease.test.mjs', `${LEASE_IMPORT}test('a', async () => {\n  await acquireMutationLease(1);\n});\n`);
+
+test("a quoted 'ps' passed to a string or RegExp method is not a ps probe", (t) => {
+  for (const body of [
+    // The exact line in psProbe that once blocked the preflight's own suite.
+    "const at = match.index + match[0].lastIndexOf('ps');",
+    "return text.indexOf('ps') + text.includes('/bin/ps') + text.startsWith('ps') + text.endsWith('ps');",
+    "return text.split('ps').join(text.replace('/bin/ps', ''));",
+    "return /x/g.exec('ps') ?? match.re.exec('ps');",
+  ]) {
+    const { root, write } = fixture(t);
+    psCallStore(write, '', body);
+    psSuite(write);
+    const result = preflightVerifier({ repoPath: root, testCommand: SUITE_COMMAND });
+    assert.equal(
+      (result.blocking ?? []).some((finding) => finding.code === 'process-inspection-suite'),
+      false,
+      body,
+    );
+  }
+});
+
+test("execFile('ps', ...) and other process calls running ps still block the suite", (t) => {
+  for (const [head, body, probeLine] of [
+    ["import { execFile } from 'node:child_process';\n", "return execFile('ps', ['-p', '1']);", 3],
+    [
+      "import { execFile } from 'node:child_process';\nimport { promisify } from 'node:util';\n",
+      "return promisify(execFile)('/bin/ps', ['-p', '1']);",
+      4,
+    ],
+    ['', "return require('child_process').exec('ps');", 2],
+    ["import { spawnSync } from 'node:child_process';\nconst PS = '/bin/ps';\n", "return spawnSync(PS, ['-p', '1']);", 2],
+  ]) {
+    const { root, write } = fixture(t);
+    psCallStore(write, head, body);
+    psSuite(write);
+    const result = preflightVerifier({ repoPath: root, testCommand: SUITE_COMMAND });
+    assert.deepEqual(
+      result.blocking,
+      [{ code: 'process-inspection-suite', path: 'test/lease.test.mjs', probe: 'lib/store.mjs', probeLine, tests: 1 }],
+      body,
+    );
+  }
 });
 
 test('an owned ps suite is mustRun, names no single test and says to verify in the primary', (t) => {

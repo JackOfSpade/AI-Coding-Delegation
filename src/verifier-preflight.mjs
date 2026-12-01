@@ -884,6 +884,7 @@ function scanVerifier({ repoPath, testCommand, denyRead = [], writeScope, ownedP
       )
         customRunner = posix.normalize(words[scriptAt]);
       if (viteBuild(words) && !['runner', 'native'].includes(configLoaderMode(words))) warn('vite-config-loader', 'testCommand');
+      if (pythonBytecodeWrite(words)) warn('python-bytecode-write', 'testCommand');
       if (scriptAt >= 0) {
         const operands = words
           .slice(scriptAt + 1)
@@ -1373,6 +1374,30 @@ function viteBuild(words) {
   }
   return false;
 }
+/** Whether a segment runs `python -m py_compile|compileall` (or `-c` code calling them) and
+ * would write `__pycache__/*.pyc` beside the source, which the verifier sandbox denies. */
+function pythonBytecodeWrite(words) {
+  const at = words.findIndex((word) => /^python[\d.]*$/.test(posix.basename(word)));
+  if (at < 0) return false;
+  // Only a pycache prefix redirects the write; PYTHONDONTWRITEBYTECODE and -B affect
+  // import-time bytecode but not py_compile/compileall.
+  for (const word of words.slice(0, at)) {
+    const assignment = /^PYTHONPYCACHEPREFIX=(.*)$/.exec(word);
+    if (assignment && assignment[1] !== '') return false;
+  }
+  for (let index = at + 1; index < words.length; index++) {
+    const word = words[index];
+    if (word === '-X' || word.startsWith('-X')) {
+      const option = word === '-X' ? (words[++index] ?? '') : word.slice(2);
+      if (/^pycache_prefix=.+/.test(option)) return false;
+      continue;
+    }
+    if (word === '-m') return ['py_compile', 'compileall'].includes(words[index + 1]);
+    if (word === '-c') return /\b(?:py_compile|compileall)\b/.test(words[index + 1] ?? '');
+    if (!word.startsWith('-')) return false;
+  }
+  return false;
+}
 const exclusion = {
   pytest: (file) => `--ignore=${shellWord(file)}`,
   vitest: (file) => `--exclude ${shellWord(file)}`,
@@ -1476,6 +1501,51 @@ const HOOK_CALL = /\b(?:beforeEach|beforeAll|before)\s*\(/g;
 // A `ps` process-inspection probe: the verifier sandbox denies exec of /bin/ps.
 const PROCESS_INSPECTION = /(?:['"`]\/?(?:bin\/)?ps['"`]|(?:^|[;&|]\s*|\s)ps\s+-)/m;
 
+/** The callee text of the call whose `(` is at `open`: `execFile`, `cp.spawnSync`,
+ * or `promisify(execFile)` for a call on a call's result. */
+function calleeBefore(text, open) {
+  let i = open - 1;
+  while (i >= 0 && /\s/.test(text[i])) i--;
+  const end = i + 1;
+  if (text[i] === ')') {
+    for (let depth = 0; i >= 0; i--) {
+      if (text[i] === ')') depth++;
+      else if (text[i] === '(' && --depth === 0) break;
+    }
+    i--;
+  }
+  while (i >= 0 && /[\w$.]/.test(text[i])) i--;
+  // A regex literal receiver (`/x/g.exec(`) keeps its closing slash in the callee.
+  return `${text[i] === '/' ? '/' : ''}${text.slice(i + 1, end)}`;
+}
+
+/** Whether a callee runs a process: a spawn/exec name (execFile, spawnSync,
+ * execa, execFileAsync, promisify(execFile)), but not `RegExp#exec` (`re.exec`). */
+function execCallee(callee) {
+  const name = callee.split('(')[0];
+  const dot = name.lastIndexOf('.');
+  if (dot >= 0 && name.slice(dot + 1) === 'exec') {
+    const receiver = name.slice(0, dot);
+    return !(
+      receiver.startsWith('/') || /(?:^|[._])(?:re|regex|regexp|pattern|matcher)$|(?:Regex|RegExp|Pattern|Matcher)$/i.test(receiver)
+    );
+  }
+  return /spawn|exec/i.test(callee);
+}
+
+/** Whether the quoted `ps` word at `start` is the command a process call runs:
+ * its first argument, or a const bound to it that is a call's first argument. */
+function execCommandLiteral(text, start) {
+  let i = start - 1;
+  while (i >= 0 && /\s/.test(text[i])) i--;
+  if (text[i] === '(') return execCallee(calleeBefore(text, i));
+  const binding = /(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*$/.exec(text.slice(Math.max(0, i - 200), i + 1));
+  if (!binding) return false;
+  for (const call of text.matchAll(new RegExp(`\\(\\s*${binding[1].replace(/\$/g, '\\$')}\\s*[,)]`, 'g')))
+    if (execCallee(calleeBefore(text, call.index))) return true;
+  return false;
+}
+
 /** The first `ps` probe that sits in a quoted string of code (a comment, a
  * template literal fixture or a regex is not a probe): its line, the named
  * functions around it, and whether it runs at module scope. Undefined when it
@@ -1489,6 +1559,10 @@ function psProbe(text, file, analysis) {
     let start = at;
     while (start > 0 && !inCode(start - 1)) start--;
     if (text[start] !== "'" && text[start] !== '"') continue;
+    // A bare `'ps'` word is a probe only as the command a spawn/exec call runs;
+    // `match[0].lastIndexOf('ps')` and other string arguments are not. A shell
+    // string (`'ps -p 1'`) names its own command and stays a probe.
+    if (/^['"`]\/?(?:bin\/)?ps['"`]$/.test(match[0]) && !execCommandLiteral(text, start)) continue;
     const moduleScope = atModuleScope(start);
     const chain = moduleScope ? [] : (analysis?.chainAt(start) ?? []);
     if (!moduleScope && !chain.length) return undefined;
@@ -2038,6 +2112,8 @@ export function verifierPreflightLines(value, { lean = false } = {}) {
   if (!value || !Array.isArray(value.warnings)) return [];
   const limit = lean ? COMPACT_FINDINGS : MAX_FINDINGS;
   const advice = {
+    'python-bytecode-write':
+      'py_compile/compileall write __pycache__/*.pyc beside the source, which the verifier sandbox denies (EPERM, VERIFY_ENV_FAILED); use a non-writing parse check such as python -c "import ast,sys; [ast.parse(open(p).read(), p) for p in sys.argv[1:]]" <files>, or set PYTHONPYCACHEPREFIX to a path under $TMPDIR',
     'native-import':
       'native Python imports may crash inside the verifier sandbox even with an accepted interpreter declaration; probe the dependencies with health verifierInterpreter + verifierImports before spending, and compare failures in the primary',
     'system-temp': 'hard-coded system temp path may fail with EPERM; use TMPDIR / os.tmpdir() / tempfile',

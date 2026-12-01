@@ -1364,6 +1364,7 @@ test('a no-id server listing does not bind its incidental cwd as a repository', 
     preexistingApplyCommand: true,
     observedTurnExtension: true,
     codeShapedHeaderValues: true,
+    pycacheVerifier: true,
     thinkingReplayRetry: true,
   });
   assert.match(result.health.server.buildHash, /^sha256:[0-9a-f]{64}$/);

@@ -521,3 +521,52 @@ test('a denied Vite temp config names the loader fix even after an unrelated den
     rmSync(workspace, { recursive: true, force: true });
   }
 });
+
+test("Python's relative __pycache__ denial is a pycache-denied environment failure that names the path", () => {
+  const found = classifyVerifierEnvironment(
+    failed("[Errno 1] Operation not permitted: 'tools/scene3d/__pycache__'", { stdout: 'running py_compile' }),
+    { writeScope: scope },
+  );
+  assert.equal(found?.kind, 'pycache-denied');
+  assert.ok(found.detail.includes('tools/scene3d/__pycache__'), found.detail);
+  assert.match(found.detail, /PYTHONPYCACHEPREFIX/);
+  const nested = classifyVerifierEnvironment(
+    failed("PermissionError: [Errno 13] Permission denied: 'x/__pycache__/m.cpython-312.pyc.1234'"),
+    {
+      writeScope: scope,
+    },
+  );
+  assert.equal(nested?.kind, 'pycache-denied');
+  assert.ok(nested.detail.includes('x/__pycache__/m.cpython-312.pyc.1234'), nested.detail);
+  assert.equal(isVerifierEnvironmentKind('pycache-denied'), true);
+});
+
+test('an absolute __pycache__ denial inside the worktree is pycache-denied even when writeScope covers it', () => {
+  const workspace = realpathSync(mkdtempSync(join(tmpdir(), 'offload-pycache-')));
+  try {
+    const path = `${workspace}/pkg/__pycache__/m.cpython-312.pyc`;
+    const found = classifyVerifierEnvironment(failed(`PermissionError: [Errno 1] Operation not permitted: '${path}'`), {
+      workspacePath: workspace,
+      writeScope: ['pkg/**'],
+    });
+    assert.equal(found?.kind, 'pycache-denied');
+    assert.ok(found.detail.includes(path), found.detail);
+  } finally {
+    rmSync(workspace, { recursive: true, force: true });
+  }
+});
+
+test('pycache-denied is the headline after an earlier permission line, and never masks an assertion failure', () => {
+  const other = "EPERM: operation not permitted, open '/opt/homebrew/etc/openssl@3/openssl.cnf'";
+  const pycache = "[Errno 1] Operation not permitted: 'tools/scene3d/__pycache__'";
+  for (const text of [`${other}\n${pycache}`, `${pycache}\n${other}`]) {
+    const found = classifyVerifierEnvironment(failed(text), { writeScope: scope });
+    assert.equal(found?.kind, 'pycache-denied', text);
+    assert.ok(found.detail.includes('tools/scene3d/__pycache__'), text);
+  }
+  assert.notEqual(
+    classifyVerifierEnvironment(failed(`AssertionError [ERR_ASSERTION]: no\n${pycache}`), { writeScope: scope })?.kind,
+    'pycache-denied',
+  );
+  assert.equal(classifyVerifierEnvironment(failed(`AssertionError [ERR_ASSERTION]: no\n${pycache}`), { writeScope: scope }), null);
+});

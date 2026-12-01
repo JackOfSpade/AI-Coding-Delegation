@@ -1939,6 +1939,23 @@ test('a loopback-denied environment failure points at the primary and forbids re
   );
 });
 
+test('a pycache-denied environment failure explains the bytecode write and spends no repair round', () => {
+  const report = compactReport({
+    id: 'oj-pycache',
+    status: 'VERIFY_ENV_FAILED',
+    workspacePath: '/w',
+    files: [{ path: 'tools/a.py', status: 'M' }],
+    verifyEnvironment: { kind: 'pycache-denied', detail: 'Python wrote bytecode to tools/scene3d/__pycache__, but the sandbox denies it' },
+    verify: { command: 'python -m py_compile tools/a.py', verdict: 'FAIL', result: { code: 1, sandbox: 'macos' } },
+  });
+  const line = report.split('\n').find((entry) => entry.startsWith('verifier environment'));
+  assert.ok(line, report);
+  assert.match(line, /Python wrote bytecode to tools\/scene3d\/__pycache__/);
+  assert.match(line, /tried to write __pycache__ bytecode, which the verifier sandbox denies/);
+  assert.match(line, /PYTHONPYCACHEPREFIX=\$TMPDIR\/pycache/);
+  assert.match(line, /no repair round was spent/);
+});
+
 test('a passed review packet with drifted quotes says how many were cited off', () => {
   const check = {
     status: 'passed',
