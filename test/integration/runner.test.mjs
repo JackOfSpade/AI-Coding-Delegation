@@ -787,7 +787,7 @@ test('macOS sandbox blocks out-of-scope and git writes', { skip: !sandboxAvailab
 });
 test(
   'a dir/** write scope lets a tool create the missing directory itself, SwiftPM-style, and nothing beside it',
-  { skip: !sandboxAvailable() },
+  { skip: !sandboxAvailable() && MACOS_SANDBOX_SKIP_REASON },
   async (t) => {
     const dir = await mkdtemp(`${tmpdir()}/offload-macos-build-`);
     t.after(() => rm(dir, { recursive: true, force: true }));
@@ -824,25 +824,27 @@ test(
   async (t) => {
     const dir = await mkdtemp(`${tmpdir()}/offload-macos-xcode-`);
     t.after(() => rm(dir, { recursive: true, force: true }));
+    // Core grants the physical developer dir; on CI runners /Applications/Xcode.app is a symlink to a versioned bundle.
+    const developer = await realpath(XCODE_DEVELOPER);
     const granted = await runCommand(
       'printf "%s\\n" "$DEVELOPER_DIR"; test -d "$DEVELOPER_DIR/Platforms/MacOSX.platform/Developer/Library/Frameworks/XCTest.framework" && xcrun swift --version',
       {
         cwd: dir,
         requireSandbox: true,
-        developerDir: XCODE_DEVELOPER,
+        developerDir: developer,
         timeoutSec: 120,
       },
     );
     assert.equal(granted.code, 0, granted.stdout + granted.stderr);
-    assert.equal(granted.stdout.split('\n')[0], XCODE_DEVELOPER);
+    assert.equal(granted.stdout.split('\n')[0], developer);
     assert.match(granted.stdout, /Apple Swift version/);
     assert.doesNotMatch(granted.stdout + granted.stderr, /license/i);
     const denied = await runCommand(`ls "${XCODE_DEVELOPER}"`, { cwd: dir, requireSandbox: true, timeoutSec: 60 });
     assert.notEqual(denied.code, 0);
-    const write = await runCommand(`touch "${XCODE_DEVELOPER}/offload-probe"`, {
+    const write = await runCommand(`touch "${developer}/offload-probe"`, {
       cwd: dir,
       requireSandbox: true,
-      developerDir: XCODE_DEVELOPER,
+      developerDir: developer,
       timeoutSec: 60,
     });
     assert.notEqual(write.code, 0, 'the grant is read and exec only');
@@ -1041,7 +1043,9 @@ test('the macOS verifier exposes the host spelling of exactly one physical per-r
   assert.equal(environment.TEMP, temp, 'TEMP is the same per-run directory');
   assert.match(basename(home), /^offload-sandbox-/);
   assert.equal(home, await realpath(dirname(home)).then((parent) => join(parent, basename(home))), 'HOME is the physical spelling');
-  assert.equal(temp, join(tmpdir(), basename(home)), 'TMPDIR is the host spelling of the same directory');
+  // A native Windows temp path is never a profile alias, so a Darwin fixture there carries the physical directory.
+  const hostSpelling = process.platform === 'win32' ? home : join(tmpdir(), basename(home));
+  assert.equal(temp, hostSpelling, 'TMPDIR is the host spelling of the same directory');
   assert.equal(existedWhileRunning, true);
   assert.equal(existsSync(home), false, 'the per-run directory is removed when the command ends');
   // The write set is exactly that directory: no /tmp, /private/tmp or /var/folders grant, ever.

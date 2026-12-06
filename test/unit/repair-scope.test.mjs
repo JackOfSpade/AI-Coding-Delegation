@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { repairOutsideScope, repairSkippedLine, safeRepairSkipped } from '../../src/repair-scope.mjs';
 import { compactReport } from '../../src/report.mjs';
@@ -14,7 +14,7 @@ const failed = (stdout) => ({ command: 'npm test', verdict: 'FAIL', result: { co
 const VERSION = 'run npm run plugin:version after changing plugins/offload';
 
 test('the plugin content-version failure is outside a job that cannot write the manifests', () => {
-  const root = '/work/tree';
+  const root = resolve('/work/tree');
   const verify = failed(tapFailure(root, 'test/unit/skill-sync.test.mjs', VERSION));
   const skipped = repairOutsideScope({ verify, scope: ['src/**', 'test/unit/x.test.mjs'], changed: ['src/a.mjs'], roots: [root] });
   assert.equal(skipped.reason, 'plugin-content-version');
@@ -25,7 +25,7 @@ test('the plugin content-version failure is outside a job that cannot write the 
 });
 
 test('the plugin check keeps the repair when the job could write a manifest or the failure touches its scope', () => {
-  const root = '/work/tree';
+  const root = resolve('/work/tree');
   const verify = failed(tapFailure(root, 'test/unit/skill-sync.test.mjs', VERSION));
   const args = { verify, changed: [], roots: [root] };
   assert.equal(repairOutsideScope({ ...args, scope: ['plugins/**'] }), undefined, 'the worker could run it itself');
@@ -48,8 +48,8 @@ test('the plugin check keeps the repair when the job could write a manifest or t
 });
 
 test('an output path that cannot be placed in the workspace keeps the repair', () => {
-  const verify = failed(tapFailure('/somewhere/else', 'test/unit/skill-sync.test.mjs', VERSION));
-  assert.equal(repairOutsideScope({ verify, scope: ['src/**'], changed: [], roots: ['/work/tree'] }), undefined);
+  const verify = failed(tapFailure(resolve('/somewhere/else'), 'test/unit/skill-sync.test.mjs', VERSION));
+  assert.equal(repairOutsideScope({ verify, scope: ['src/**'], changed: [], roots: [resolve('/work/tree')] }), undefined);
 });
 
 test('failing tests outside the scope are skipped only when nothing the job changed could affect them', async () => {
@@ -133,7 +133,7 @@ const skillFailure = (root, message, { file = 'test/integration/mcp.test.mjs', c
 const SKILLS = ['plugins/offload/skills/offload_economy/SKILL.md', 'plugins/offload/skills/offload_premium/SKILL.md'];
 
 test('a verifier that fails only on skill-text checks is skipped even when the job owns the test file', () => {
-  const root = '/work/tree';
+  const root = resolve('/work/tree');
   const verify = failed(skillFailure(root, 'the skill never mentions capability loopbackPreflightBlocking'));
   const skipped = repairOutsideScope({ verify, scope: ['src/**', 'test/integration/mcp.test.mjs'], changed: ['src/a.mjs'], roots: [root] });
   assert.deepEqual(skipped, { reason: 'skill-text', paths: SKILLS, missing: ['loopbackPreflightBlocking'] });
@@ -150,7 +150,7 @@ test('a verifier that fails only on skill-text checks is skipped even when the j
 });
 
 test('skill-text failures keep the repair when the worker can write a skill or another test fails', () => {
-  const root = '/work/tree';
+  const root = resolve('/work/tree');
   const verify = failed(skillFailure(root, 'the skill never mentions capability loopbackPreflightBlocking'));
   assert.equal(repairOutsideScope({ verify, scope: ['src/**', 'plugins/offload/skills/**'], changed: [], roots: [root] }), undefined);
   assert.equal(repairOutsideScope({ verify, scope: ['src/**', SKILLS[0]], changed: [], roots: [root] }), undefined, 'one writable skill');
@@ -167,7 +167,7 @@ test('skill-text failures keep the repair when the worker can write a skill or a
 });
 
 test('the skill-sync body check and a mixed plugin version failure are skill-text too', () => {
-  const root = '/work/tree';
+  const root = resolve('/work/tree');
   const sync = failed(
     skillFailure(root, 'edit both SKILL.md bodies together; only frontmatter may differ', { file: 'test/unit/skill-sync.test.mjs' }),
   );

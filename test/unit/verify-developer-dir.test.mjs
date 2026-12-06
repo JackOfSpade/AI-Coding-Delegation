@@ -11,6 +11,8 @@ import {
 } from '../../src/verify-developer-dir.mjs';
 import { XCODE_LICENSE_RECORD, developerRootOf, macosProfile } from '../../src/sandbox.mjs';
 
+const WINDOWS_SKIP = process.platform === 'win32' && 'Xcode developer directories are macOS paths; not applicable on Windows';
+
 function fakeXcode(base, name = 'Xcode-fake.app', { xctest = true } = {}) {
   const developer = join(base, name, 'Contents', 'Developer');
   mkdirSync(join(developer, 'usr', 'bin'), { recursive: true });
@@ -18,7 +20,7 @@ function fakeXcode(base, name = 'Xcode-fake.app', { xctest = true } = {}) {
   return developer;
 }
 
-test('resolveVerifierDeveloperDir accepts an Xcode developer dir outside the repo and grants its bundle', () => {
+test('resolveVerifierDeveloperDir accepts an Xcode developer dir outside the repo and grants its bundle', { skip: WINDOWS_SKIP }, () => {
   const base = realpathSync(mkdtempSync(join(tmpdir(), 'offload-devdir-')));
   const repo = join(base, 'repo');
   mkdirSync(repo);
@@ -33,7 +35,7 @@ test('resolveVerifierDeveloperDir accepts an Xcode developer dir outside the rep
   }
 });
 
-test('resolveVerifierDeveloperDir refuses anything that is not a developer dir, or sits in the repository', () => {
+test('resolveVerifierDeveloperDir refuses anything that is not a developer dir, or sits in the repository', { skip: WINDOWS_SKIP }, () => {
   const base = realpathSync(mkdtempSync(join(tmpdir(), 'offload-devdir-bad-')));
   try {
     const plain = join(base, 'plain');
@@ -84,31 +86,35 @@ test('a developer root grants read and exec of the bundle and the license record
   assert.throws(() => macosProfile({ repoPath: '/repo', tempPath: '/private/tmp/probe', developerRoot: 'Xcode.app' }), /absolute/);
 });
 
-test('verifierSwiftStatus: not-applicable without a Swift project, partial with a suggestion, ok once declared', () => {
-  const base = realpathSync(mkdtempSync(join(tmpdir(), 'offload-swift-status-')));
-  const repo = join(base, 'repo');
-  mkdirSync(repo);
-  try {
-    assert.deepEqual(verifierSwiftStatus(repo), { status: 'not-applicable', reason: 'not-a-swift-project' });
-    writeFileSync(join(repo, 'Package.swift'), '// swift-tools-version:5.9\n');
-    assert.deepEqual(swiftProjectMarkers(repo), ['Package.swift']);
-    const developer = fakeXcode(base);
-    const select = () => developer;
-    const undeclared = verifierSwiftStatus(repo, { execFile: select, list: () => [] });
-    assert.equal(undeclared.status, 'partial');
-    assert.equal(undeclared.reason, 'developer-dir-undeclared');
-    assert.equal(undeclared.suggestedDeveloperDir, developer);
-    const declared = verifierSwiftStatus(repo, { developerDir: developer, execFile: select, list: () => [] });
-    assert.equal(declared.status, 'ok');
-    assert.equal(declared.developerDir, developer);
-    const bare = fakeXcode(base, 'Bare.app', { xctest: false });
-    assert.equal(
-      verifierSwiftStatus(repo, { developerDir: bare, execFile: select, list: () => [] }).reason,
-      'developer-dir-without-xctest',
-    );
-    const clt = verifierSwiftStatus(repo, { execFile: () => '/Library/Developer/CommandLineTools', list: () => [], exists: () => false });
-    assert.deepEqual([clt.status, clt.reason], ['missing', 'xctest-unavailable']);
-  } finally {
-    rmSync(base, { recursive: true, force: true });
-  }
-});
+test(
+  'verifierSwiftStatus: not-applicable without a Swift project, partial with a suggestion, ok once declared',
+  { skip: WINDOWS_SKIP },
+  () => {
+    const base = realpathSync(mkdtempSync(join(tmpdir(), 'offload-swift-status-')));
+    const repo = join(base, 'repo');
+    mkdirSync(repo);
+    try {
+      assert.deepEqual(verifierSwiftStatus(repo), { status: 'not-applicable', reason: 'not-a-swift-project' });
+      writeFileSync(join(repo, 'Package.swift'), '// swift-tools-version:5.9\n');
+      assert.deepEqual(swiftProjectMarkers(repo), ['Package.swift']);
+      const developer = fakeXcode(base);
+      const select = () => developer;
+      const undeclared = verifierSwiftStatus(repo, { execFile: select, list: () => [] });
+      assert.equal(undeclared.status, 'partial');
+      assert.equal(undeclared.reason, 'developer-dir-undeclared');
+      assert.equal(undeclared.suggestedDeveloperDir, developer);
+      const declared = verifierSwiftStatus(repo, { developerDir: developer, execFile: select, list: () => [] });
+      assert.equal(declared.status, 'ok');
+      assert.equal(declared.developerDir, developer);
+      const bare = fakeXcode(base, 'Bare.app', { xctest: false });
+      assert.equal(
+        verifierSwiftStatus(repo, { developerDir: bare, execFile: select, list: () => [] }).reason,
+        'developer-dir-without-xctest',
+      );
+      const clt = verifierSwiftStatus(repo, { execFile: () => '/Library/Developer/CommandLineTools', list: () => [], exists: () => false });
+      assert.deepEqual([clt.status, clt.reason], ['missing', 'xctest-unavailable']);
+    } finally {
+      rmSync(base, { recursive: true, force: true });
+    }
+  },
+);

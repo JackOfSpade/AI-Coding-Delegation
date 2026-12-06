@@ -296,6 +296,34 @@ export const STRICT_SKIP_ALLOWLIST = Object.freeze(
     ],
     ['MCP e2e: a job that did not ask for a review packet reports none', 'the POSIX stdio end-to-end suite does not run on Windows'],
     ['a per-run directory a command left read-only is still removed, and a symlink out of it is never followed', 'POSIX permissions'],
+    [
+      'a dir/** write scope lets a tool create the missing directory itself, SwiftPM-style, and nothing beside it',
+      'requires an available macOS sandbox',
+    ],
+    [
+      'a granted developer dir lets a sandboxed verifier run the Xcode toolchain and see XCTest; without it Xcode is unreadable',
+      'requires an available macOS sandbox',
+    ],
+    [
+      'an import probe names a module installed only in the host user site-packages',
+      'POSIX interpreter layouts are not applicable on Windows',
+    ],
+    [
+      'Core validates verifierDeveloperDir before any job and hands the verifier that developer dir',
+      'Xcode developer directories are macOS paths; not applicable on Windows',
+    ],
+    [
+      'resolveVerifierDeveloperDir accepts an Xcode developer dir outside the repo and grants its bundle',
+      'Xcode developer directories are macOS paths; not applicable on Windows',
+    ],
+    [
+      'resolveVerifierDeveloperDir refuses anything that is not a developer dir, or sits in the repository',
+      'Xcode developer directories are macOS paths; not applicable on Windows',
+    ],
+    [
+      'verifierSwiftStatus: not-applicable without a Swift project, partial with a suggestion, ok once declared',
+      'Xcode developer directories are macOS paths; not applicable on Windows',
+    ],
   ].map(([name, reason]) => Object.freeze({ name, reason })),
 );
 
