@@ -495,6 +495,16 @@ export function macosProfile({
     // Shell redirections commonly target this null device; it is a sink, not
     // a readable host tree.
     '(allow file-write-data (literal "/dev/null"))',
+    // Verifier-only: CPython seeds hash randomization from, and os.urandom
+    // reads, the random device; without it system Python dies at startup.
+    // Entropy is not secret host data. Read-only literal nodes, never a write
+    // and never a subpath of /dev.
+    ...(resolvedInterpreter.length || allowRootMetadata
+      ? [
+          '(allow file-read-data (literal "/dev/urandom") (literal "/dev/random"))',
+          '(allow file-read-metadata (literal "/dev/urandom") (literal "/dev/random"))',
+        ]
+      : []),
     ...[...traversalMetadata].sort().map((path) => `(allow file-read-metadata (literal ${q(path)}))`),
     // `subpath` does not grant the directory node itself. Permit each exact
     // root as data too, so the shell can enter its physical cwd without

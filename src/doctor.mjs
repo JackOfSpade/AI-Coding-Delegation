@@ -386,6 +386,9 @@ const LIVE_MAX_TOKENS = 32;
 // test that same wire, and a reasoning model needs room to think before its
 // forced call. At gpt-6.1-sol prices two reserved turns still fit the cap.
 const LIVE_RESPONSES_MAX_TOKENS = 1_024;
+// A Claude tool_use block (id, name, JSON input) does not fit in 32 output
+// tokens, and with tool choice on auto Claude may think before calling.
+const LIVE_ANTHROPIC_MAX_TOKENS = 256;
 const LIVE_FRAMING_TOKENS = 1024;
 const LIVE_TOOL = [
   {
@@ -540,8 +543,13 @@ export async function doctorLive({ probe, maxUsd, configPath, repoPath, env = pr
   let measuredUsd = 0,
     reservedUsd = 0;
   const responsesProbe = provider instanceof OpenAIResponsesProvider;
+  const probeMaxTokens = responsesProbe
+    ? LIVE_RESPONSES_MAX_TOKENS
+    : providerConfig.type === 'anthropic-messages'
+      ? LIVE_ANTHROPIC_MAX_TOKENS
+      : undefined;
   const request = async (messages, requestOptions) => {
-    const options = responsesProbe ? { ...requestOptions, max_tokens: LIVE_RESPONSES_MAX_TOKENS } : requestOptions;
+    const options = probeMaxTokens ? { ...requestOptions, max_tokens: probeMaxTokens } : requestOptions;
     const reservation = worstReservation(table, model, messages, options);
     if (measuredUsd + reservation.usd > maxUsd) throw new Error('live probe cap is insufficient for the next reserved request');
     reservedUsd += reservation.usd;
@@ -554,10 +562,13 @@ export async function doctorLive({ probe, maxUsd, configPath, repoPath, env = pr
     if (measuredUsd > maxUsd || priced.usd > reservation.usd) throw new Error('live probe observed usage beyond its reserved cap');
     return { response, priced };
   };
+  // Current Claude models reject a forced tool_choice ("tool" or "any") with
+  // HTTP 400, and jobs never force one on Anthropic, so that probe asks for
+  // the call in the prompt and leaves tool choice on auto.
   const first = await request(
     firstMessages,
     providerConfig.type === 'anthropic-messages'
-      ? { tool_choice: { type: 'tool', name: 'offload_doctor_echo' } }
+      ? undefined
       : { tool_choice: { type: 'function', function: { name: 'offload_doctor_echo' } } },
   );
   if (first.response.toolCalls?.length !== 1) throw new Error('live probe first response must contain exactly one tool call');

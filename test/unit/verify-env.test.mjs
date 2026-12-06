@@ -570,3 +570,37 @@ test('pycache-denied is the headline after an earlier permission line, and never
   );
   assert.equal(classifyVerifierEnvironment(failed(`AssertionError [ERR_ASSERTION]: no\n${pycache}`), { writeScope: scope }), null);
 });
+
+test('a Python startup that cannot read the random device is classified with a random-device cause', () => {
+  const ran = (command, stderr, extra = {}) => ({ command, ...failed(stderr, extra) });
+  const command = '/usr/bin/python3 -c "import ast"';
+  const startup =
+    'Fatal Python error: _Py_HashRandomization_Init: failed to get random numbers to initialize Python\nPython runtime state: preinitialized';
+  const hash = classifyVerifierEnvironment(ran(command, startup, { code: 134 }));
+  assert.equal(hash.kind, 'permission-denied');
+  assert.equal(hash.cause, 'random-device-denied');
+  assert.match(hash.detail, /PYTHONHASHSEED=0/);
+  assert.match(hash.detail, /verifierInterpreter/);
+  assert.ok(hash.detail.length < 240, hash.detail.length);
+
+  const urandom = classifyVerifierEnvironment(
+    ran(command, "PermissionError: [Errno 1] Operation not permitted: '/dev/urandom'", { code: 1 }),
+  );
+  assert.equal(urandom.kind, 'permission-denied');
+  assert.equal(urandom.cause, 'random-device-denied');
+  assert.doesNotMatch(urandom.detail, /write scope/);
+
+  // Other interpreter-startup results carry their own cause.
+  const encodings = classifyVerifierEnvironment(
+    ran(
+      '/Users/me/.venv/bin/python -m pytest',
+      "Fatal Python error: init_fs_encoding: failed\nModuleNotFoundError: No module named 'encodings'",
+    ),
+  );
+  assert.equal(encodings.kind, 'permission-denied');
+  assert.equal(encodings.cause, 'interpreter-startup');
+
+  // The same text under a non-Python command is not a Python random-device failure.
+  const node = classifyVerifierEnvironment(ran('node check.js', startup, { code: 134 }));
+  assert.notEqual(node?.cause, 'random-device-denied');
+});

@@ -258,6 +258,71 @@ function scriptedFetch(scripts) {
     },
   };
 }
+test('live doctor probes Anthropic without a forced tool_choice and with room for a tool_use block', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'offload-doctor-anthropic-'));
+  const configPath = join(dir, 'config.json');
+  await writeFile(
+    join(dir, 'pricing.json'),
+    JSON.stringify({
+      fetched_at: '2026-10-01',
+      models: {
+        'claude-sonnet-5-5': {
+          usd_per_1m: {
+            input_cache_hit: { off_peak: 0, peak: 0 },
+            input_cache_miss: { off_peak: 1, peak: 1 },
+            output: { off_peak: 1, peak: 1 },
+          },
+        },
+      },
+    }),
+  );
+  await writeFile(
+    configPath,
+    JSON.stringify({
+      providers: {
+        claude: { type: 'anthropic-messages', baseUrl: 'http://localhost', keyRef: 'env:DOCTOR_LIVE_KEY', pricingFile: 'pricing.json' },
+      },
+      profiles: { claude: { provider: 'claude', model: 'claude-sonnet-5-5' } },
+      default: 'claude',
+      limits: { maxTurns: 1, timeoutMinutes: 1, maxUsd: 1 },
+    }),
+  );
+  const sse = (events) =>
+    new Response(events.map((event) => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join(''), { status: 200 });
+  const model = 'claude-sonnet-5-5';
+  const scripts = [
+    [
+      { type: 'message_start', message: { model, usage: { input_tokens: 9 } } },
+      { type: 'content_block_start', index: 0, content_block: { type: 'tool_use', id: 'toolu_1', name: 'offload_doctor_echo', input: {} } },
+      { type: 'content_block_delta', index: 0, delta: { type: 'input_json_delta', partial_json: '{"ok":true}' } },
+      { type: 'content_block_stop', index: 0 },
+      { type: 'message_delta', delta: { stop_reason: 'tool_use' }, usage: { output_tokens: 40 } },
+      { type: 'message_stop' },
+    ],
+    [
+      { type: 'message_start', message: { model, usage: { input_tokens: 13 } } },
+      { type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } },
+      { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'ok' } },
+      { type: 'content_block_stop', index: 0 },
+      { type: 'message_delta', delta: { stop_reason: 'end_turn' }, usage: { output_tokens: 2 } },
+      { type: 'message_stop' },
+    ],
+  ];
+  const bodies = [];
+  const fetchImpl = async (_url, init) => {
+    bodies.push(JSON.parse(init.body));
+    return sse(scripts.shift());
+  };
+  const result = await doctorLive({ configPath, env: { DOCTOR_LIVE_KEY: 'live-test-key' }, maxUsd: 0.02, fetchImpl });
+  assert.equal(result.live, true);
+  assert.equal(result.first.toolCall, true);
+  assert.equal(bodies.length, 2);
+  // Claude rejects tool_choice "tool"/"any" with HTTP 400; the probe must leave it on auto.
+  assert.equal(bodies[0].tool_choice, undefined);
+  assert.equal(bodies[1].tool_choice, undefined);
+  assert.equal(bodies[0].max_tokens, 256);
+  assert.equal(bodies[1].max_tokens, 256);
+});
 test('live doctor uses two no-retry, pre-reserved synthetic requests and replays reasoning', async () => {
   const mock = scriptedFetch([
     { chunks: [{ model: 'mock', choices: [{ delta: { reasoning_content: 'mock reasoning' } }] }, tool(), usage(9, 1)] },

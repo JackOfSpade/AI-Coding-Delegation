@@ -148,3 +148,35 @@ test('a run under the configured fraction of its expectation warns; it is never 
   assert.deepEqual(verifierDurationWarnings(runs, [], 0.25), [], 'no expectation, no warning');
   assert.equal(verifierDurationWarnings(runs, [{ source: 'history', ms: 35_000 }], 0.05).length, 0, 'the fraction is configurable');
 });
+
+test('a failure with a cause and no files says the interpreter failed, and legacy interpreter details infer the cause', () => {
+  const at = '2026-10-20T14:00:00Z';
+  const jobs = [
+    {
+      id: 'random',
+      verifyEnvironmentHistory: [{ kind: 'permission-denied', cause: 'random-device-denied', files: [], observedAt: at }],
+    },
+    {
+      id: 'legacy',
+      verifyEnvironmentHistory: [
+        {
+          kind: 'permission-denied',
+          detail:
+            'an interpreter or virtualenv outside the worktree must be declared with verifierInterpreter (read and exec only); denied: interpreter startup',
+          observedAt: at,
+        },
+      ],
+    },
+    { id: 'plain', verifyEnvironmentHistory: [{ kind: 'permission-denied', detail: 'permission denied outside the.', observedAt: at }] },
+    { id: 'invented', verifyEnvironmentHistory: [{ kind: 'permission-denied', cause: 'bogus', observedAt: at }] },
+  ];
+  const [random, legacy, plain, invented] = sessionVerifierFailures(jobs, { sessionStartedAt: '2026-10-20T12:00:00Z' });
+  assert.equal(random.cause, 'random-device-denied');
+  assert.match(random.advice, /PYTHONHASHSEED=0/);
+  assert.match(random.advice, /not a test file/);
+  assert.equal(legacy.cause, 'interpreter-startup');
+  assert.match(legacy.advice, /verifierInterpreter/);
+  assert.equal(plain.cause, undefined);
+  assert.match(plain.advice, /Offending files could not be resolved/);
+  assert.equal(invented.cause, undefined);
+});

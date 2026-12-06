@@ -119,6 +119,11 @@ const clip = (value, max = MAX_DETAIL) =>
 const interpreterDetail = (path) =>
   `an interpreter or virtualenv outside the worktree must be declared with verifierInterpreter (read and exec only) and called by absolute path; denied: ${path ? clip(path, 90) : 'interpreter startup'}`;
 
+const RANDOM_DEVICE_DENIED =
+  /_Py_HashRandomization_Init|(?:operation not permitted|permission denied)[^\n]{0,80}\/dev\/u?random\b|\/dev\/u?random\b[^\n]{0,80}(?:operation not permitted|permission denied)/i;
+const RANDOM_DEVICE_DETAIL =
+  'Python could not read the random device at startup (no test file is at fault); update/restart Offload (verifier now grants /dev/urandom), else set PYTHONHASHSEED=0 in testCommand (enough for ast.parse) or declare verifierInterpreter';
+
 // Shell diagnostics put the target immediately before the denial reason,
 // while Python/Node errors usually put it after. Prefer those positions over
 // an earlier absolute shell/script name, and preserve spaces inside the path.
@@ -267,6 +272,11 @@ export function classifyVerifierEnvironment(verify, { workspacePath, writeScope 
       };
   }
 
+  // CPython reads the random device at startup (hash randomization) and in
+  // os.urandom. A denied read is the sandbox profile, not a test file.
+  if (!assertionFailure && RANDOM_DEVICE_DENIED.test(text) && PYTHON_COMMAND.test(testCommand))
+    return { kind: 'permission-denied', cause: 'random-device-denied', detail: RANDOM_DEVICE_DETAIL };
+
   // Every permission line is read: the actionable temp-dir denial must not be
   // lost to whichever other denial happens to print first.
   let denied;
@@ -322,13 +332,13 @@ export function classifyVerifierEnvironment(verify, { workspacePath, writeScope 
     // A bare `.../bin/` (CPython's realpath of its own directory) only counts as
     // an interpreter denial for a Python command.
     if (!ownedByWorker && !insideWorkspace && (INTERPRETER_PATH.test(path) || (/\/bin\/?$/.test(path) && PYTHON_COMMAND.test(testCommand))))
-      denied ??= { kind: 'permission-denied', detail: interpreterDetail(path) };
+      denied ??= { kind: 'permission-denied', cause: 'interpreter-startup', detail: interpreterDetail(path) };
     else if (!ownedByWorker)
       denied ??= { kind: 'permission-denied', detail: `permission denied outside the job's write scope: ${clip(path)}` };
   }
   // An interpreter that dies at startup names no path: its standard library was
   // unreadable, which is the same undeclared-interpreter denial.
   if (!denied && !assertionFailure && INTERPRETER_STARTUP.test(text) && PYTHON_COMMAND.test(testCommand))
-    return { kind: 'permission-denied', detail: interpreterDetail() };
+    return { kind: 'permission-denied', cause: 'interpreter-startup', detail: interpreterDetail() };
   return denied ?? null;
 }

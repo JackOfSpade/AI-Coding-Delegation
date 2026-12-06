@@ -9,6 +9,7 @@ import {
   VerifierInterpreterError,
   interpreterPathsOption,
   normalizeInterpreterDeclaration,
+  probeFailureDetail,
   probeVerifierInterpreter,
   publicVerifierInterpreter,
   pythonProjectMarkers,
@@ -461,6 +462,80 @@ test('probing a declaration runs python -c inside the sandbox and reports each o
 
   const invalidImports = await probeVerifierInterpreter(join(root, 'venv'), { ...context, imports: ['torch; exploit'] });
   assert.deepEqual([invalidImports.status, invalidImports.reason, invalidImports.accepted], ['missing', 'invalid-imports', false]);
+});
+
+const PYTEST_TRACEBACK = [
+  'Traceback (most recent call last):',
+  '  File "<string>", line 5, in <module>',
+  '    importlib.import_module(name)',
+  '  File "/py/lib/python3.99/site-packages/_pytest/_code/code.py", line 37, in <module>',
+  '    import pluggy',
+  "ModuleNotFoundError: No module named 'pluggy'",
+  '',
+].join('\n');
+
+test('probe failure detail carries the traceback exception line, not its header', () => {
+  assert.deepEqual(probeFailureDetail(PYTEST_TRACEBACK), {
+    detail: "ModuleNotFoundError: No module named 'pluggy' (at /py/lib/python3.99/site-packages/_pytest/_code/code.py:37)",
+    exception: 'ModuleNotFoundError',
+    missingModule: 'pluggy',
+  });
+  const denied = probeFailureDetail(
+    [
+      'Traceback (most recent call last):',
+      '  File "/py/site-packages/pkg/__init__.py", line 3, in <module>',
+      "    open('/Users/me/.cache/pkg/lock', 'w')",
+      "PermissionError: [Errno 1] Operation not permitted: '/Users/me/.cache/pkg/lock'",
+    ].join('\n'),
+  );
+  assert.equal(denied.exception, 'PermissionError');
+  assert.equal(denied.deniedPath, '/Users/me/.cache/pkg/lock');
+  assert.match(denied.detail, /^PermissionError: .*Operation not permitted.*\(at \/py\/site-packages\/pkg\/__init__\.py:3\)$/);
+  // Chained tracebacks report the last exception raised.
+  const chained = probeFailureDetail(
+    `${PYTEST_TRACEBACK}\nDuring handling of the above exception, another exception occurred:\n\nTraceback (most recent call last):\n  File "x.py", line 1, in <module>\nImportError: cannot import name 'y'\n`,
+  );
+  assert.equal(chained.exception, 'ImportError');
+  assert.equal(chained.missingModule, undefined);
+  // Non-traceback stderr keeps its first line, as before.
+  assert.deepEqual(probeFailureDetail('sh: /x/python3: Operation not permitted\nmore\n'), {
+    detail: 'sh: /x/python3: Operation not permitted',
+  });
+  assert.deepEqual(probeFailureDetail(''), { detail: '' });
+});
+
+test('an import probe names a module installed only in the host user site-packages', { skip: POSIX_SKIP }, async (t) => {
+  const { root, context } = await sandboxRoot(t);
+  const base = join(root, 'base');
+  await installation(base);
+  await copiedVenv(join(root, 'venv'), base);
+  const home = join(root, 'home');
+  const userSite = join(home, 'Library', 'Python', '3.99', 'lib', 'python', 'site-packages');
+  await mkdir(join(userSite, 'pluggy'), { recursive: true });
+  const failing = {
+    code: 1,
+    stdout: '__OFFLOAD_PYTHON_VERSION__=3.99.1 (main) [fake]\n__OFFLOAD_PYTHON_IMPORT__=pytest\n',
+    stderr: PYTEST_TRACEBACK,
+  };
+  const probe = (homeDir) =>
+    probeVerifierInterpreter(join(root, 'venv'), { ...context, imports: ['pytest'], homeDir, run: async () => failing });
+
+  const named = await probe(home);
+  const entry = named.interpreters[0];
+  assert.equal(named.status, 'partial');
+  assert.equal(entry.importing, 'pytest');
+  assert.equal(entry.missingModule, 'pluggy');
+  assert.equal(entry.cause, 'user-site-packages');
+  assert.equal(entry.userSite, userSite);
+  assert.match(entry.detail, /^ModuleNotFoundError: No module named 'pluggy'/);
+  assert.match(named.note, /pluggy is installed only in the user site-packages/);
+  assert.match(named.note, / -s -m pip install pluggy`: -s hides the user site/);
+
+  // A module missing everywhere gets the exception detail but no user-site cause.
+  const elsewhere = await probe(join(root, 'empty-home'));
+  assert.equal(elsewhere.interpreters[0].missingModule, 'pluggy');
+  assert.equal(elsewhere.interpreters[0].cause, undefined);
+  assert.match(elsewhere.note, /an import probe failed inside the verifier sandbox/);
 });
 
 test(

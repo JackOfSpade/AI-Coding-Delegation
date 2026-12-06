@@ -56,9 +56,12 @@ test('macOS profile grants a declared interpreter root read and exec, never writ
   assert.ok(verifier.includes('(allow file-read-metadata (literal "/"))'), 'a verifier can stat the root node');
   assert.ok(!verifier.includes('(subpath "/")'), 'nothing under the root is granted through the root');
   assert.equal(
-    verifier.replace('(allow file-read-metadata (literal "/"))\n', ''),
+    verifier
+      .replace('(allow file-read-metadata (literal "/"))\n', '')
+      .replace('(allow file-read-data (literal "/dev/urandom") (literal "/dev/random"))\n', '')
+      .replace('(allow file-read-metadata (literal "/dev/urandom") (literal "/dev/random"))\n', ''),
     plain,
-    'the root node is the only difference from the worker profile',
+    'the root node and the read-only random devices are the only differences from the worker profile',
   );
   assert.equal(macosProfile({ repoPath: '/repo', allowRootMetadata: false }), plain, 'false is byte-identical to omitted');
   assert.throws(() => macosProfile({ repoPath: '/repo', allowRootMetadata: 'yes' }), /allowRootMetadata must be boolean/);

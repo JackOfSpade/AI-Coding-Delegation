@@ -879,6 +879,7 @@ const safeVerifyEnvironment = (value) =>
     ? {
         kind: value.kind,
         detail: String(value.detail ?? '').slice(0, 240),
+        ...(value.cause === 'interpreter-startup' || value.cause === 'random-device-denied' ? { cause: value.cause } : {}),
         ...(verifierFiles(value.files).length ? { files: verifierFiles(value.files) } : {}),
         ...(value.specifier ? { specifier: String(value.specifier).slice(0, 214) } : {}),
         ...(typeof value.applyThenVerify === 'string' && value.applyThenVerify.trim()

@@ -474,6 +474,56 @@ print(${JSON.stringify(IMPORTS_COMPLETE)}, flush=True)`)}`
     : '-c "import sys; print(sys.version)"';
 
 /**
+ * Summarize probe stderr. A Python traceback starts with its outermost frame,
+ * so its first line ("Traceback (most recent call last):") says nothing; the
+ * exception line (type and message, including any denied path) and the frame
+ * that raised it come last. Non-traceback stderr keeps its first line.
+ */
+export function probeFailureDetail(stderr) {
+  const lines = String(stderr ?? '')
+    .split(/\r?\n/)
+    .filter((line) => line.trim());
+  const start = lines.findLastIndex((line) => line.startsWith('Traceback (most recent call last):'));
+  if (start === -1) return { detail: clip(lines[0] ?? '') };
+  const tail = lines.slice(start + 1);
+  const exceptionLine = tail.findLast((line) => /^[A-Za-z_][\w.]*(?::|$)/.test(line));
+  if (!exceptionLine) return { detail: clip(lines[start]) };
+  const frame = tail.slice(0, tail.lastIndexOf(exceptionLine)).findLast((line) => /^\s*File "/.test(line));
+  const at = frame && /File "([^"]+)", line (\d+)/.exec(frame);
+  const exception = /^([A-Za-z_][\w.]*)/.exec(exceptionLine)[1];
+  const missing = /^ModuleNotFoundError: No module named '([\w.]+)'/.exec(exceptionLine)?.[1];
+  const denied = /\[Errno (?:1|13)\] (?:Operation not permitted|Permission denied): '([^']+)'/.exec(exceptionLine)?.[1];
+  return {
+    detail: clip(`${exceptionLine.trim()}${at ? ` (at ${at[1]}:${at[2]})` : ''}`),
+    exception: clip(exception, 120),
+    ...(missing ? { missingModule: clip(missing, 120) } : {}),
+    ...(denied ? { deniedPath: clip(denied, MAX_PATH) } : {}),
+  };
+}
+
+/**
+ * The verifier sandbox gives Python a private HOME, so packages installed with
+ * `pip install --user` are invisible inside it. When a missing module exists in
+ * the host user site for this Python version, return that directory.
+ */
+function hostUserSiteWith(moduleName, version, home = homedir()) {
+  const minor = /^(\d+)\.(\d+)/.exec(String(version ?? ''));
+  if (!minor || !moduleName || !home) return undefined;
+  const top = moduleName.split('.')[0];
+  const sites = [
+    join(home, 'Library', 'Python', `${minor[1]}.${minor[2]}`, 'lib', 'python', 'site-packages'),
+    join(home, '.local', 'lib', `python${minor[1]}.${minor[2]}`, 'site-packages'),
+  ];
+  for (const site of sites)
+    for (const candidate of [join(site, top), join(site, `${top}.py`)])
+      try {
+        statSync(candidate);
+        return site;
+      } catch {}
+  return undefined;
+}
+
+/**
  * Run `<interpreter> -c "import sys; print(sys.version)"` inside the real
  * verifier sandbox with the declaration applied, so a primary learns before it
  * spends a job whether the declared interpreter works. Never throws for a
@@ -481,7 +531,7 @@ print(${JSON.stringify(IMPORTS_COMPLETE)}, flush=True)`)}`
  */
 export async function probeVerifierInterpreter(
   declared,
-  { run = runCommand, timeoutSec = 10, imports: requestedImports, ...context } = {},
+  { run = runCommand, timeoutSec = 10, imports: requestedImports, homeDir, ...context } = {},
 ) {
   let imports;
   try {
@@ -523,6 +573,9 @@ export async function probeVerifierInterpreter(
           const environment = classifyVerifierEnvironment({ command, verdict: 'FAIL', result });
           const importing = lines.findLast((line) => line.startsWith(IMPORT_MARKER))?.slice(IMPORT_MARKER.length);
           const importCrashed = !!version && imports.includes(importing) && (result?.code === 139 || result?.signal === 'SIGSEGV');
+          const failureDetail = probeFailureDetail(result?.stderr);
+          const userSite =
+            failureDetail.missingModule && version ? hostUserSiteWith(failureDetail.missingModule, version, homeDir) : undefined;
           interpreters.push({
             ...entry,
             status: 'failed',
@@ -537,11 +590,8 @@ export async function probeVerifierInterpreter(
             ...(Number.isInteger(result?.code) ? { exitCode: result.code } : {}),
             ...(environment?.module ? { module: environment.module } : importCrashed ? { module: importing } : {}),
             ...(environment?.nativeModule ? { nativeModule: environment.nativeModule } : {}),
-            detail: clip(
-              String(result?.stderr ?? '')
-                .split(/\r?\n/)
-                .find((line) => line.trim()) ?? '',
-            ),
+            ...failureDetail,
+            ...(userSite ? { cause: 'user-site-packages', userSite } : {}),
           });
         }
       } catch (error) {
@@ -566,9 +616,11 @@ export async function probeVerifierInterpreter(
     ...(resolved.metadataPaths?.length ? { metadataReadPaths: resolved.metadataPaths } : {}),
     ...(imports.length ? { imports } : {}),
     note: failed
-      ? failed.phase === 'imports'
-        ? 'the declaration was accepted and Python started, but an import probe failed inside the verifier sandbox; check the same imports in the primary before spending. This is not a verdict on the code'
-        : 'the declaration was accepted but the interpreter did not run inside the verifier sandbox; inspect the probe failure before spending'
+      ? failed.cause === 'user-site-packages'
+        ? `${failed.missingModule} is installed only in the user site-packages ${failed.userSite}, which the verifier sandbox never exposes (it gives Python a private HOME). Install it into the interpreter itself (\`${failed.interpreter} -s -m pip install ${failed.missingModule.split('.')[0]}\`: -s hides the user site, so pip does not skip it as already installed), or use a virtualenv and declare that. This is not a verdict on the code`
+        : failed.phase === 'imports'
+          ? 'the declaration was accepted and Python started, but an import probe failed inside the verifier sandbox; check the same imports in the primary before spending. This is not a verdict on the code'
+          : 'the declaration was accepted but the interpreter did not run inside the verifier sandbox; inspect the probe failure before spending'
       : imports.length
         ? 'the declared interpreter and requested imports ran inside the verifier sandbox; this probes only those imports, not the test suite'
         : 'the declared interpreter runs inside the verifier sandbox (read and exec only, never write); native imports and the test suite are untested. Use verifierImports before spending on tests with native dependencies',

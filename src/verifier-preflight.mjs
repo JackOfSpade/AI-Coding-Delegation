@@ -2196,7 +2196,15 @@ export function verifierPreflightLines(value, { lean = false } = {}) {
     ...(value.previousFailures ?? []).map((failure) =>
       failure.inCommand?.length === 0 && failure.files?.length
         ? `verifier session note: ${failure.jobId} (${failure.kind}): ${failure.files.join(', ')} no longer run by this testCommand`
-        : `verifier session warning: ${failure.jobId} (${failure.kind}): ${(failure.inCommand ?? failure.files).join(', ') || 'offending files unknown'}; exclude these files from testCommand and check them in the primary before spending again`,
+        : failure.cause && !(failure.inCommand ?? failure.files ?? []).length
+          ? `verifier session warning: ${failure.jobId} (${failure.kind}): Python interpreter failed at startup (${
+              failure.cause === 'random-device-denied' ? 'random device denied' : 'interpreter not readable'
+            }), not a test file; ${
+              failure.cause === 'random-device-denied'
+                ? 'set PYTHONHASHSEED=0 in testCommand or declare verifierInterpreter'
+                : 'declare verifierInterpreter and call it by absolute path'
+            }`
+          : `verifier session warning: ${failure.jobId} (${failure.kind}): ${(failure.inCommand ?? failure.files).join(', ') || 'offending files unknown'}; exclude these files from testCommand and check them in the primary before spending again`,
     ),
     narrowingLine(value),
     ...(Number.isInteger(value.mustRunBlockers) && value.mustRunBlockers && !psSuitesOnly(value)

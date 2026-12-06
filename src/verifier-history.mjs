@@ -52,6 +52,22 @@ export function verifierFailureFiles(verify, resolvedFiles = []) {
   return verifierFiles([...files]);
 }
 
+const CAUSE_ADVICE = {
+  'random-device-denied':
+    'The Python interpreter failed at startup because the random device was denied, not a test file: set PYTHONHASHSEED=0 in testCommand (enough for an ast.parse-only check) or declare verifierInterpreter, and update Offload.',
+  'interpreter-startup':
+    'The interpreter failed at startup, not a test file: declare verifierInterpreter and call it by absolute path in testCommand.',
+};
+// Legacy observations predate `cause`; only the interpreter-declaration detail
+// is recognised, and nothing is re-run to infer it.
+const LEGACY_INTERPRETER_DETAIL = 'an interpreter or virtualenv outside the worktree must be declared';
+const observationCause = (observation) =>
+  observation.cause === 'interpreter-startup' || observation.cause === 'random-device-denied'
+    ? observation.cause
+    : typeof observation.detail === 'string' && observation.detail.startsWith(LEGACY_INTERPRETER_DETAIL)
+      ? 'interpreter-startup'
+      : undefined;
+
 /** Durable records also work across detached worker processes. Legacy records
  * are re-scanned only on a failure, so their old three-file advisory is usable. */
 export function sessionVerifierFailures(jobs, { sessionStartedAt, repoPath } = {}) {
@@ -78,13 +94,16 @@ export function sessionVerifierFailures(jobs, { sessionStartedAt, repoPath } = {
         const scan = preflightVerifier({ repoPath, testCommand: job.testCommand, denyRead: job.denyRead });
         files = verifierFailureFiles(job.verify, scan?.resolvedFiles);
       }
+      const cause = observationCause(observation);
       failures.push({
         jobId: job.id,
         kind: observation.kind,
+        ...(cause ? { cause } : {}),
         files,
         advice: files.length
           ? 'Exclude these files from the next testCommand and verify them in the primary checkout before spending again.'
-          : 'Offending files could not be resolved; inspect the verifier output and narrow testCommand before spending again.',
+          : (cause && CAUSE_ADVICE[cause]) ||
+            'Offending files could not be resolved; inspect the verifier output and narrow testCommand before spending again.',
       });
       if (failures.length >= 24) return failures;
     }

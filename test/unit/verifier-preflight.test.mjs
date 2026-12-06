@@ -1852,3 +1852,18 @@ test('narrowTestCommand returns the reason when every runner file argument would
   );
   assert.deepEqual(narrowed.drop, ['scripts/tests/a.js', 'scripts/tests/b.js']);
 });
+
+test('a session failure with a cause and no files prints an interpreter-startup warning, not unknown files', () => {
+  const lines = (failure) => verifierPreflightLines({ warnings: [], previousFailures: [failure] }).join('\n');
+  const random = lines({ jobId: 'j1', kind: 'permission-denied', files: [], cause: 'random-device-denied' });
+  assert.match(random, /verifier session warning: j1 \(permission-denied\): Python interpreter failed at startup \(random device denied\)/);
+  assert.match(random, /PYTHONHASHSEED=0/);
+  assert.doesNotMatch(random, /offending files unknown/);
+  const startup = lines({ jobId: 'j2', kind: 'permission-denied', files: [], cause: 'interpreter-startup' });
+  assert.match(startup, /interpreter not readable/);
+  assert.match(startup, /declare verifierInterpreter and call it by absolute path/);
+  assert.doesNotMatch(startup, /offending files unknown/);
+  const plain = lines({ jobId: 'j3', kind: 'permission-denied', files: [] });
+  assert.match(plain, /j3 \(permission-denied\): offending files unknown; exclude these files/);
+  assert.doesNotMatch(plain, /startup/);
+});
