@@ -1080,7 +1080,7 @@ export async function probeWorkerPython({
   if (platform !== 'darwin') return workerPython('not-probed', 'no-worker-sandbox');
   let scratch;
   try {
-    scratch = mkdtemp(join(tmp(), 'offload-worker-probe-'));
+    scratch = mkdtemp(posix.join(tmp(), 'offload-worker-probe-'));
   } catch {
     return workerPython('unknown', 'probe-failed');
   }

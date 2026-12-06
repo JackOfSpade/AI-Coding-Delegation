@@ -462,7 +462,7 @@ test('ledger privacy: no prompt or response text on disk, and exactly the allowe
     assert.equal(entry.error, null);
     assert.equal(entry.usage.reasoningTokens, 123);
     assert.equal(entry.ts, new Date(OFF_PEAK).toISOString());
-    assert.equal(statSync(h.ledgerPath).mode & 0o077, 0, 'ledger is owner-only');
+    if (process.platform !== 'win32') assert.equal(statSync(h.ledgerPath).mode & 0o077, 0, 'ledger is owner-only');
   } finally {
     h.done();
   }

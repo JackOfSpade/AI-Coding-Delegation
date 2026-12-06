@@ -126,7 +126,7 @@ function referencedPaths(text, roots) {
     if (/^node:|\/node_modules\//.test(normal)) return;
     unplaced = true;
   };
-  for (const match of text.matchAll(/file:\/\/(\/[^\s):'"]+?\.(?:[cm]?[jt]sx?|py))(?=[:\s)'"]|$)/g)) {
+  for (const match of text.matchAll(/file:\/\/(\/(?:[A-Za-z]:)?[^\s):'"]+?\.(?:[cm]?[jt]sx?|py))(?=[:\s)'"]|$)/g)) {
     let path;
     try {
       path = fileURLToPath(`file://${match[1]}`);

@@ -1752,59 +1752,63 @@ test('Core forwards applyThenVerify, its timeout and the request signal to the m
   }
 });
 
-test('Core validates verifierDeveloperDir before any job and hands the verifier that developer dir', async () => {
-  const path = await repo('offload-core-developer-dir-');
-  const outside = await realpath(await mkdtemp(`${tmpdir()}/offload-core-xcode-`));
-  const developer = join(outside, 'Xcode-test.app', 'Contents', 'Developer');
-  await mkdir(join(developer, 'usr', 'bin'), { recursive: true });
-  const isolation = {
-    create: createIsolatedWorktree,
-    open: openIsolatedWorktree,
-    cleanup: cleanupIsolatedWorktree,
-    integrateRecorded: integrateRecordedTree,
-  };
-  const seen = [];
-  const core = createCore({
-    config: { loaded, resolveKey: () => 'credential', isolation },
-    isolation,
-    worker: {
-      run: async (job) => {
-        await mkdir(join(job.workspacePath, 'src'), { recursive: true });
-        await writeFile(join(job.workspacePath, 'src', 'a.swift'), 'let a = 1\n');
-        return { status: 'DONE' };
+test(
+  'Core validates verifierDeveloperDir before any job and hands the verifier that developer dir',
+  { skip: process.platform === 'win32' && 'Xcode developer directories are macOS paths; not applicable on Windows' },
+  async () => {
+    const path = await repo('offload-core-developer-dir-');
+    const outside = await realpath(await mkdtemp(`${tmpdir()}/offload-core-xcode-`));
+    const developer = join(outside, 'Xcode-test.app', 'Contents', 'Developer');
+    await mkdir(join(developer, 'usr', 'bin'), { recursive: true });
+    const isolation = {
+      create: createIsolatedWorktree,
+      open: openIsolatedWorktree,
+      cleanup: cleanupIsolatedWorktree,
+      integrateRecorded: integrateRecordedTree,
+    };
+    const seen = [];
+    const core = createCore({
+      config: { loaded, resolveKey: () => 'credential', isolation },
+      isolation,
+      worker: {
+        run: async (job) => {
+          await mkdir(join(job.workspacePath, 'src'), { recursive: true });
+          await writeFile(join(job.workspacePath, 'src', 'a.swift'), 'let a = 1\n');
+          return { status: 'DONE' };
+        },
       },
-    },
-    runner: {
-      sandboxAvailable: () => true,
-      verify: async (command, options) => {
-        seen.push(options.developerDir);
-        return { command, verdict: 'PASS', result: { code: 0, stdout: 'ok\n', sandbox: 'macos' } };
+      runner: {
+        sandboxAvailable: () => true,
+        verify: async (command, options) => {
+          seen.push(options.developerDir);
+          return { command, verdict: 'PASS', result: { code: 0, stdout: 'ok\n', sandbox: 'macos' } };
+        },
       },
-    },
-  });
-  try {
-    await assert.rejects(
-      () => core.start({ repoPath: path, task: 'x', ownedPaths: ['src/**'], testCommand: 'swift test', verifierDeveloperDir: outside }),
-      /verifierDeveloperDir: must be an Xcode developer directory/,
-    );
-    const started = await core.start({
-      repoPath: path,
-      task: 'swift',
-      ownedPaths: ['src/**'],
-      testCommand: 'swift test --disable-sandbox --build-system native',
-      verifierDeveloperDir: developer,
     });
-    assert.equal(started.verifierDeveloperDir.developerDir, developer);
-    assert.equal(started.verifierDeveloperDir.appliesTo, 'verifier');
-    const done = await core.wait(started.jobId, { repoPath: path, timeoutSec: TERMINAL_WAIT_SEC });
-    assert.equal(done.status, 'DONE_VERIFIED');
-    assert.deepEqual(seen, [developer]);
-  } finally {
-    await core.shutdown();
-    await rm(path, { recursive: true, force: true });
-    await rm(outside, { recursive: true, force: true });
-  }
-});
+    try {
+      await assert.rejects(
+        () => core.start({ repoPath: path, task: 'x', ownedPaths: ['src/**'], testCommand: 'swift test', verifierDeveloperDir: outside }),
+        /verifierDeveloperDir: must be an Xcode developer directory/,
+      );
+      const started = await core.start({
+        repoPath: path,
+        task: 'swift',
+        ownedPaths: ['src/**'],
+        testCommand: 'swift test --disable-sandbox --build-system native',
+        verifierDeveloperDir: developer,
+      });
+      assert.equal(started.verifierDeveloperDir.developerDir, developer);
+      assert.equal(started.verifierDeveloperDir.appliesTo, 'verifier');
+      const done = await core.wait(started.jobId, { repoPath: path, timeoutSec: TERMINAL_WAIT_SEC });
+      assert.equal(done.status, 'DONE_VERIFIED');
+      assert.deepEqual(seen, [developer]);
+    } finally {
+      await core.shutdown();
+      await rm(path, { recursive: true, force: true });
+      await rm(outside, { recursive: true, force: true });
+    }
+  },
+);
 test('Core reads the repository testOutput templates for applyThenVerifyTolerate on a custom runner', async () => {
   const testOutput = {
     failureLine: 'FAIL {file} :: {name}:',
