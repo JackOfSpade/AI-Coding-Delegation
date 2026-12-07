@@ -2043,3 +2043,43 @@ test('a preexisting-unchanged report with only a narrowing reason says to drop t
     /applyThenVerify `/,
   );
 });
+
+test('a silent PASS prints the verify warning in compact and full reports; a PASS with output does not', () => {
+  const job = (verify) => ({
+    id: 'oj-silent',
+    status: 'DONE_VERIFIED',
+    verify: { command: 'node a.test.mjs', verdict: 'PASS', result: { code: 0 }, ...verify },
+  });
+  const warning =
+    "verify warning: the testCommand exited 0 with no output, so no test may have run (a file that only exports its tests runs nothing when executed directly); check that testCommand runs the project's test runner before trusting this PASS.";
+  for (const detail of ['compact', 'full']) {
+    const silent = compactReport(job({ silentPass: true }), { detail });
+    assert.equal(silent.split('\n').filter((line) => line === warning).length, 1);
+    assert.match(silent, /verify: `node a.test.mjs` PASS \(exit 0\)/);
+    const loud = compactReport(job({}), { detail });
+    assert.equal(loud.split('\n').filter((line) => line.startsWith('verify warning:')).length, 0);
+    const falsy = compactReport(job({ silentPass: false }), { detail });
+    assert.equal(falsy.split('\n').filter((line) => line.startsWith('verify warning:')).length, 0);
+  }
+});
+
+test('a preexisting-unchanged report says how many snapshot failures the job fixed, only when it fixed some', () => {
+  const job = (verifyEnvironment) => ({
+    id: 'oj-fixed',
+    status: 'VERIFY_ENV_FAILED',
+    workspacePath: '/w',
+    files: [{ path: 'src/a.js', status: 'M' }],
+    verifyEnvironment: { kind: 'preexisting-unchanged', detail: '16 failing test(s), none changed by this job', ...verifyEnvironment },
+  });
+  const sentence =
+    'This job fixed 3 of the 19 failing test(s) on the start snapshot and added no new failure; the 16 still failing were already failing before it.';
+  for (const detail of ['compact', 'full']) {
+    const fixed = compactReport(job({ fixed: 3, snapshotFailures: 19 }), { detail });
+    assert.ok(fixed.includes(`. ${sentence} Every failing test is one this job did not change`));
+    const none = compactReport(job({ fixed: 0, snapshotFailures: 19 }), { detail });
+    assert.doesNotMatch(none, /This job fixed/);
+    assert.ok(none.includes('Every failing test is one this job did not change'));
+    const absent = compactReport(job({}), { detail });
+    assert.doesNotMatch(absent, /This job fixed/);
+  }
+});

@@ -154,6 +154,16 @@ function narrowedAdvice(environmentFailure) {
   return '';
 }
 
+/** A plain statement that the job fixed some snapshot failures and added none. */
+function fixedAdvice(environmentFailure) {
+  const fixed = environmentFailure?.fixed;
+  if (environmentFailure?.kind !== 'preexisting-unchanged' || !Number.isSafeInteger(fixed) || fixed <= 0) return '';
+  const total = environmentFailure.snapshotFailures;
+  if (!Number.isSafeInteger(total) || total < fixed)
+    return ` This job fixed ${scalar(fixed)} failing test(s) on the start snapshot and added no new failure.`;
+  return ` This job fixed ${scalar(fixed)} of the ${scalar(total)} failing test(s) on the start snapshot and added no new failure; the ${scalar(total - fixed)} still failing were already failing before it.`;
+}
+
 /** Advice for a verifier-environment failure, which is not a repair-able code failure. */
 function environmentLine(job, environmentFailure, { reportMode, primaryChecked, applyRunning }) {
   return !reportMode && isVerifierEnvironmentKind(environmentFailure?.kind)
@@ -177,7 +187,7 @@ function environmentLine(job, environmentFailure, { reportMode, primaryChecked, 
                     : environmentFailure.kind === 'loopback-denied'
                       ? ' A test bound a local TCP port, which the verifier sandbox denies unless verifier.allowLoopback is enabled in the Offload config. Run those suites in the primary checkout and give the next job a testCommand without them; do not have the worker rewrite the existing server fixtures.'
                       : environmentFailure.kind === 'preexisting-unchanged'
-                        ? ` Every failing test is one this job did not change and fails identically on the untouched start snapshot, so the failures are pre-existing or environmental, not caused by the worker: confirm them in the primary checkout, and give the next job a testCommand that excludes them or use verifierMode "baseline-diff".${narrowedAdvice(environmentFailure)}`
+                        ? `${fixedAdvice(environmentFailure)} Every failing test is one this job did not change and fails identically on the untouched start snapshot, so the failures are pre-existing or environmental, not caused by the worker: confirm them in the primary checkout, and give the next job a testCommand that excludes them or use verifierMode "baseline-diff".${narrowedAdvice(environmentFailure)}`
                         : environmentFailure.kind === 'sandbox-dominated'
                           ? " Most of the suite's child-process/Git fixtures cannot run in the verifier sandbox, so the runs are no evidence about the change: run that suite in the primary checkout, and give the next job a testCommand without those files."
                           : ''
@@ -318,7 +328,13 @@ export function compactReport(job, { detail = 'full', stall, spend } = {}) {
       ? `verifier environment (round ${repairRound}): ${scalar(repairBase.verifyEnvironment.detail || repairBase.verifyEnvironment.kind)}`
       : '';
   const baselineDiff = !reportMode && baseline ? baselineLines(baseline, lean) : '';
-  const durationWarnings = !reportMode ? durationWarningLines(job.verify?.durationWarnings) : '';
+  const silentPassLine =
+    !reportMode && job.verify?.silentPass === true
+      ? "verify warning: the testCommand exited 0 with no output, so no test may have run (a file that only exports its tests runs nothing when executed directly); check that testCommand runs the project's test runner before trusting this PASS."
+      : '';
+  const durationWarnings = !reportMode
+    ? [durationWarningLines(job.verify?.durationWarnings), silentPassLine].filter(Boolean).join('\n')
+    : '';
   // The command is still running (or being reverted): the diff is in the
   // primary but nothing has decided whether it stays, so it is not yet a
   // revert candidate.

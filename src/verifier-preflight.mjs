@@ -7,6 +7,18 @@ import { SYSTEM_TEMP_PATH } from './verify-env.mjs';
 
 const SOURCE = /\.(?:[cm]?[jt]sx?|py|sh|json)$/;
 const TEST_CODE = /\.(?:[cm]?[jt]sx?|py)$/;
+const JS_FILE = /\.[cm]?[jt]sx?$/;
+// The file operands a `node --test` segment names (not option values, not globs).
+function nodeTestOperands(words) {
+  const files = [];
+  for (let index = words.indexOf('--test') + 1; index > 0 && index < words.length; index++) {
+    const word = words[index];
+    if (word.startsWith('-')) {
+      if (VALUE_FLAGS.has(word)) index++;
+    } else if (JS_FILE.test(word) && !/[*?[]/.test(word)) files.push(word);
+  }
+  return files;
+}
 const SKIP = new Set(['node_modules', '.git', '.venv', 'venv', 'coverage', 'dist', 'build']);
 const MAX_FILES = 256;
 const MAX_BYTES = 8_000_000;
@@ -858,6 +870,31 @@ function scanVerifier({ repoPath, testCommand, denyRead = [], writeScope, ownedP
   // Script runners given explicit test-file arguments (`node runner.js a.js`):
   // a runner that loads every suite but runs only the ones it is given.
   const runners = [];
+  // JS files a command segment runs directly that only export their tests as objects.
+  const exportOnlySuites = [];
+  const exportOnlyTexts = new Map();
+  const jsText = (path) => {
+    if (!exportOnlyTexts.has(path)) {
+      let text;
+      try {
+        text = read(path);
+      } catch {}
+      exportOnlyTexts.set(path, text);
+    }
+    return exportOnlyTexts.get(path);
+  };
+  // The number of object tests of a file that exports them and calls no test(): 0 otherwise.
+  const exportOnlyCounts = new Map();
+  const exportOnlyTests = (path) => {
+    if (!exportOnlyCounts.has(path)) {
+      const text = JS_FILE.test(path) ? jsText(path) : undefined;
+      let count = 0;
+      if (typeof text === 'string' && /\bexport\s+default\b|\bmodule\.exports\s*=/.test(text) && !suiteCallSpans(text, TEST_CALL).length)
+        count = suiteObjectTests(text).length;
+      exportOnlyCounts.set(path, count);
+    }
+    return exportOnlyCounts.get(path);
+  };
   const command = (text, depth = 0) => {
     if (commands.has(text) || depth > 8) {
       limited = true;
@@ -874,13 +911,24 @@ function scanVerifier({ repoPath, testCommand, denyRead = [], writeScope, ownedP
       if (depth === 0) words0.push({ words, spans: parsed.spans[segment], matched, script });
       const scriptAt = interpreterScriptIndex(words);
       const runner = segmentRunner(words);
+      // A JS test file run directly (`node a.js`, `node --test a.js`) that only exports its tests runs none.
+      const direct = [];
+      if (scriptAt >= 0) {
+        if (TEST_CODE.test(words[scriptAt])) direct.push(words[scriptAt]);
+      } else if (runner === 'node-test') direct.push(...nodeTestOperands(words));
+      for (const file of direct) {
+        const path = posix.normalize(file);
+        if (!exportOnlySuites.some((entry) => entry.suite === path) && exportOnlyTests(path) > 0)
+          exportOnlySuites.push({ suite: path, tests: exportOnlyTests(path) });
+      }
       // A script that is itself a test file (`node test/a.test.js`) prints node:test output, not a custom format.
       if (
         !customRunner &&
         scriptAt >= 0 &&
         !runner &&
         /[./]/.test(words[scriptAt]) &&
-        !TEST_FILE_NAME.test(posix.basename(words[scriptAt]))
+        !TEST_FILE_NAME.test(posix.basename(words[scriptAt])) &&
+        !exportOnlySuites.some((entry) => entry.suite === posix.normalize(words[scriptAt]))
       )
         customRunner = posix.normalize(words[scriptAt]);
       if (viteBuild(words) && !['runner', 'native'].includes(configLoaderMode(words))) warn('vite-config-loader', 'testCommand');
@@ -925,6 +973,68 @@ function scanVerifier({ repoPath, testCommand, denyRead = [], writeScope, ownedP
     }
   };
   command(testCommand);
+  if (exportOnlySuites.length) {
+    const importsSuite = (runnerPath, text, suite) => {
+      const base = posix.dirname(runnerPath);
+      for (const pattern of [/\bfrom\s*['"]([^'"]+)['"]/g, /\bimport\s*['"]([^'"]+)['"]/g, /\bimport\s*\(\s*['"]([^'"]+)['"]\s*\)/g])
+        for (const [, specifier] of text.matchAll(pattern))
+          if (specifier.startsWith('.') && posix.normalize(posix.join(base, specifier)) === suite) return true;
+      return false;
+    };
+    // A project runner: a plain JS script (not a test file, not itself export-only).
+    const plainRunner = (path) => JS_FILE.test(path) && !TEST_FILE_NAME.test(posix.basename(path)) && exportOnlyTests(path) === 0;
+    let scripts = {};
+    try {
+      const parsed = JSON.parse(read('package.json'));
+      if (parsed?.scripts && typeof parsed.scripts === 'object') scripts = parsed.scripts;
+    } catch {}
+    const runnerFor = (suite) => {
+      for (const body of Object.values(scripts)) {
+        if (typeof body !== 'string') continue;
+        for (const words of commandSegments(body).segments) {
+          const at = interpreterScriptIndex(words);
+          if (at < 0) continue;
+          const path = posix.normalize(words[at]);
+          if (path === suite || !plainRunner(path)) continue;
+          const text = jsText(path);
+          if (typeof text === 'string' && importsSuite(path, text, suite))
+            return {
+              runner: path,
+              base: words
+                .slice(0, at + 1)
+                .map(shellWord)
+                .join(' '),
+            };
+        }
+      }
+      const dir = posix.dirname(suite);
+      const inside = (file) => {
+        const parent = posix.dirname(file);
+        return parent === '.' || parent === dir || dir.startsWith(`${parent}/`);
+      };
+      const near = candidates
+        .filter((file) => file !== suite && JS_FILE.test(file) && inside(file))
+        .sort((a, b) => posix.dirname(b).length - posix.dirname(a).length)
+        .slice(0, 200);
+      for (const file of near) {
+        if (!plainRunner(file)) continue;
+        const text = jsText(file);
+        if (typeof text === 'string' && importsSuite(file, text, suite)) return { runner: file, base: `node ${shellWord(file)}` };
+      }
+      return undefined;
+    };
+    const suitePaths = exportOnlySuites.map((entry) => shellWord(entry.suite));
+    for (const { suite, tests } of exportOnlySuites) {
+      const found = runnerFor(suite);
+      blocking.push({
+        code: 'export-only-suite',
+        path: 'testCommand',
+        suite,
+        tests,
+        ...(found ? { runner: found.runner, command: [found.base, ...suitePaths].join(' ') } : {}),
+      });
+    }
+  }
   const resolvedFiles = new Set();
   const cache = new Map();
   // The listener call in code each read file has, if any (a raw-text mention is only a warning).
@@ -1259,7 +1369,7 @@ function scanVerifier({ repoPath, testCommand, denyRead = [], writeScope, ownedP
     }
   }
   // A suite that also has a blocker needs no second report.
-  for (const warning of pendingTestWarnings) if (!flaggedSuites.has(warning.path)) warnings.push(warning);
+  for (const finding of pendingTestWarnings) if (!flaggedSuites.has(finding.path)) blocking.push(finding);
   // Not certain to be denied, so never refused; scoping treats them like the rest.
   let uncertain = uncertainFound;
   let advisory = [];
@@ -1308,7 +1418,7 @@ function scanVerifier({ repoPath, testCommand, denyRead = [], writeScope, ownedP
       continue;
     }
     // Every test of the suite fails, so no single test can be skipped or named.
-    if (finding.code === 'process-inspection-suite') {
+    if (finding.code === 'process-inspection-suite' || finding.code === 'process-inspection-tests') {
       if (isOwned(finding.path)) finding.mustRun = true;
       kept.push(finding);
       continue;
@@ -1331,6 +1441,7 @@ function scanVerifier({ repoPath, testCommand, denyRead = [], writeScope, ownedP
   }
   blocking.splice(0, blocking.length, ...kept);
   const mustRunBlockers = blocking.filter((finding) => finding.mustRun).length;
+  const suggestedExportOnly = blocking.find((finding) => finding.code === 'export-only-suite' && finding.command)?.command;
   const namedBlocker = blocking.find((finding) => finding.mustRun && typeof finding.testName === 'string');
   const testNameExclusion = namedBlocker ? testNameExclusionFor(testCommand, namedBlocker.testName) : undefined;
   const result = {
@@ -1347,6 +1458,7 @@ function scanVerifier({ repoPath, testCommand, denyRead = [], writeScope, ownedP
     ...(mustRunBlockers ? { mustRunBlockers } : {}),
     ...(testNameExclusion ? { testNameExclusion } : {}),
     ...(customRunner ? { customRunner } : {}),
+    ...(suggestedExportOnly ? { suggestedTestCommand: suggestedExportOnly } : {}),
     ...(advisory.length ? { advisory: advisory.slice(0, MAX_FINDINGS), advisoryCount: advisory.length } : {}),
     ...(scopes.length
       ? {
@@ -2011,6 +2123,10 @@ const BLOCKING_ADVICE = {
     'the verifier sandbox denies bind unless verifier.allowLoopback is enabled, so the run is certain to end VERIFY_ENV_FAILED (loopback-denied); drop the suite from testCommand and run it in the primary, enable verifier.allowLoopback, or pass acceptVerifierBlockers: true',
   'process-inspection-suite':
     'drop the suite from testCommand and run it in the primary checkout, or pass acceptVerifierBlockers: true to start anyway',
+  'process-inspection-tests':
+    'drop the suite from testCommand and run it in the primary checkout, or pass acceptVerifierBlockers: true to start anyway',
+  'export-only-suite':
+    "run the suite through the project's test runner instead of executing the file, or pass acceptVerifierBlockers: true to start anyway",
 };
 /** Why a blocker inside the job's own suite cannot be dropped from testCommand,
  * and the command that skips only the test it fails in. */
@@ -2032,6 +2148,16 @@ function verifierBlockingLines(value, { limit = MAX_FINDINGS } = {}) {
   const lines = shown.slice(0, limit).map((finding) => {
     const place = `${finding.path}${Number.isInteger(finding.line) ? `:${finding.line}` : ''}`;
     const runBy = finding.testFiles?.length ? `; run by ${finding.testFiles.join(', ')}` : '';
+    if (finding.code === 'export-only-suite')
+      return `verifier blocker: testCommand runs ${finding.suite} directly, but it only exports its ${finding.tests} test(s) as objects and runs none, so the verifier would pass with no test run — ${
+        finding.command ? `run it through the project runner: \`${finding.command}\`` : "run it through the project's test runner instead"
+      }`;
+    if (finding.code === 'process-inspection-tests') {
+      const fix = finding.mustRun
+        ? 'this suite is in ownedPaths, so omit testCommand (or drop the suite from it) and verify it in the primary with offload_apply verifiedBy, because applyThenVerify runs under the same sandbox and cannot pass either'
+        : BLOCKING_ADVICE['process-inspection-suite'];
+      return `verifier blocker: ${finding.path}: ${finding.tests} of ${finding.of} test(s) reach the ps process-identity probe at ${finding.probe}:${finding.probeLine}; the verifier sandbox denies exec of /bin/ps (spawn EPERM), so those tests are certain to fail there — ${fix}`;
+    }
     if (finding.code === 'process-inspection-suite') {
       const fix = finding.mustRun
         ? 'this suite is in ownedPaths, so omit testCommand (or drop the suite from it) and verify it in the primary with offload_apply verifiedBy, because applyThenVerify runs under the same sandbox and cannot pass either'
@@ -2105,11 +2231,13 @@ const verifierScopeLines = (value) => [
     ),
 ];
 const narrowingLine = (value) =>
-  value?.suggestedTestCommand
-    ? `verifier suggestion: drop ${(value.drop ?? []).join(', ')} from testCommand: \`${value.suggestedTestCommand}\` (static rewrite; review before use)`
-    : value?.narrowing
-      ? `verifier suggestion: drop ${(value.drop ?? []).join(', ') || 'the files above'} from testCommand by hand (${value.narrowing})`
-      : undefined;
+  value?.suggestedTestCommand && !(value.drop ?? []).length
+    ? `verifier suggestion: run the project runner instead: \`${value.suggestedTestCommand}\` (static rewrite; review before use)`
+    : value?.suggestedTestCommand
+      ? `verifier suggestion: drop ${(value.drop ?? []).join(', ')} from testCommand: \`${value.suggestedTestCommand}\` (static rewrite; review before use)`
+      : value?.narrowing
+        ? `verifier suggestion: drop ${(value.drop ?? []).join(', ') || 'the files above'} from testCommand by hand (${value.narrowing})`
+        : undefined;
 
 /** The narrowest alternative when a custom runner blocks and baseline-diff cannot parse it. */
 function customRunnerAlternative(value) {
@@ -2127,15 +2255,27 @@ function customRunnerAlternative(value) {
 const psSuitesOnly = (value) =>
   Array.isArray(value?.blocking) &&
   value.blocking.some((finding) => finding?.mustRun) &&
-  value.blocking.every((finding) => !finding?.mustRun || finding.code === 'process-inspection-suite');
+  value.blocking.every(
+    (finding) => !finding?.mustRun || finding.code === 'process-inspection-suite' || finding.code === 'process-inspection-tests',
+  );
 
 /** The refusal `offload_start` raises for blocking findings, before any job exists. */
 export function verifierBlockingMessage(value) {
+  const blocking = Array.isArray(value?.blocking) ? value.blocking : [];
+  const exportOnly = blocking.some((finding) => finding?.code === 'export-only-suite');
+  const exportOnlyAlone = exportOnly && blocking.every((finding) => finding?.code === 'export-only-suite');
+  const noTest = 'A testCommand that runs only export-only test files executes no test, so a pass would prove nothing.';
   return (
     [
-      'verifier preflight refused the start: the testCommand runs writes the verifier sandbox is certain to deny, so the job would end VERIFY_ENV_FAILED after spending its budget.',
-      Array.isArray(value?.blocking) && value.blocking.some((finding) => finding?.code === 'process-inspection-suite')
+      exportOnlyAlone
+        ? `verifier preflight refused the start: ${noTest}`
+        : 'verifier preflight refused the start: the testCommand runs writes the verifier sandbox is certain to deny, so the job would end VERIFY_ENV_FAILED after spending its budget.',
+      exportOnly && !exportOnlyAlone ? noTest : undefined,
+      blocking.some((finding) => finding?.code === 'process-inspection-suite')
         ? 'A suite that reaches a ps probe in every test cannot pass in the verifier.'
+        : undefined,
+      blocking.some((finding) => finding?.code === 'process-inspection-tests')
+        ? 'A suite whose tests reach a ps probe fails in the verifier whatever the change does.'
         : undefined,
       ...verifierBlockingLines(value, { limit: COMPACT_FINDINGS }),
       ...verifierScopeLines(value),
@@ -2237,12 +2377,32 @@ export function verifierPreflightLines(value, { lean = false } = {}) {
   ].filter(Boolean);
 }
 
-const findingView = ({ code, path, line, call, target, extraWritable, runner, mustRun, testName, skippedBy, probe, probeLine, tests }) => ({
+const findingView = ({
   code,
   path,
+  line,
+  call,
+  target,
+  extraWritable,
+  runner,
+  mustRun,
+  testName,
+  skippedBy,
+  probe,
+  probeLine,
+  tests,
+  of,
+  suite,
+  command,
+}) => ({
+  code,
+  path,
+  ...(typeof suite === 'string' ? { suite } : {}),
   ...(typeof probe === 'string' ? { probe } : {}),
   ...(Number.isInteger(probeLine) ? { probeLine } : {}),
   ...(Number.isInteger(tests) ? { tests } : {}),
+  ...(Number.isInteger(of) ? { of } : {}),
+  ...(typeof command === 'string' ? { command } : {}),
   ...(Number.isInteger(line) ? { line } : {}),
   ...(call ? { call } : {}),
   ...(target ? { target } : {}),

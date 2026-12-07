@@ -120,6 +120,10 @@ test('MCP lists exact tools, initializes, pings and dispatches', async () => {
     runnerArgumentNarrowing: true,
     verifierRandomDevice: true,
     verifierImportCause: true,
+    exportOnlySuiteBlocking: true,
+    processInspectionTestsBlocking: true,
+    silentPassWarning: true,
+    preexistingFixedCount: true,
   });
   assert.ok(
     values.some((value) => value.id === null && value.result?.tools),

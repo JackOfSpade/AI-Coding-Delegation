@@ -1456,7 +1456,7 @@ test('a suite whose every test reaches a ps probe through call levels and a barr
   assert.equal(view.tests, 3);
 });
 
-test('a suite with a test that does not reach the ps probe keeps only the warning', (t) => {
+test('a suite with a test that does not reach the ps probe is a process-inspection-tests blocker', (t) => {
   const { root, write } = fixture(t);
   psFixture(write);
   write(
@@ -1464,12 +1464,15 @@ test('a suite with a test that does not reach the ps probe keeps only the warnin
     `${LEASE_IMPORT}test('a', async () => {\n  await acquireMutationLease(1);\n});\ntest('b', () => {\n  assert.ok(true);\n});\n`,
   );
   const result = preflightVerifier({ repoPath: root, testCommand: SUITE_COMMAND });
-  assert.equal(result.status, 'warning');
-  assert.equal(result.blocking, undefined);
+  assert.equal(result.status, 'blocking');
+  assert.deepEqual(
+    result.blocking.map(({ code, path }) => `${code}:${path}`),
+    // The one reaching test makes the suite a process-inspection-tests blocker, no longer a warning.
+    ['process-inspection-tests:test/lease.test.mjs'],
+  );
   assert.deepEqual(
     result.warnings.map(({ code, path }) => `${code}:${path}`),
-    // The one reaching test makes the suite a process-inspection-tests warning, never a blocker.
-    ['child-process:lib/store.mjs', 'process-inspection:lib/store.mjs', 'process-inspection-tests:test/lease.test.mjs'],
+    ['child-process:lib/store.mjs', 'process-inspection:lib/store.mjs'],
   );
 });
 
@@ -1755,11 +1758,11 @@ function partialFixture(t, { barrel = "export { acquireLease, plainValue } from 
   return { root, write };
 }
 
-test('a ps probe reached by some tests of a suite through a barrel is a process-inspection-tests warning, not a blocker', (t) => {
+test('a ps probe reached by some tests of a suite through a barrel is a process-inspection-tests blocker', (t) => {
   const { root } = partialFixture(t);
   const result = preflightVerifier({ repoPath: root, testCommand: PARTIAL_COMMAND });
   assert.deepEqual(
-    result.warnings.filter((warning) => warning.code === 'process-inspection-tests'),
+    result.blocking.filter((finding) => finding.code === 'process-inspection-tests'),
     [
       {
         code: 'process-inspection-tests',
@@ -1772,27 +1775,28 @@ test('a ps probe reached by some tests of a suite through a barrel is a process-
       },
     ],
   );
-  // The suite whose every test reaches the probe still blocks, and only it.
-  assert.deepEqual(result.blocking, [
-    { code: 'process-inspection-suite', path: 'scripts/tests/all.js', probe: 'apps/store.js', probeLine: 14, tests: 2 },
-  ]);
+  // The suite whose every test reaches the probe blocks too, as a suite-wide blocker.
+  assert.deepEqual(
+    result.blocking.filter((finding) => finding.code === 'process-inspection-suite'),
+    [{ code: 'process-inspection-suite', path: 'scripts/tests/all.js', probe: 'apps/store.js', probeLine: 14, tests: 2 }],
+  );
+  assert.equal(result.warnings.filter((warning) => warning.code === 'process-inspection-tests').length, 0);
   const lines = verifierPreflightLines(result);
   assert.ok(
     lines.includes(
-      'verifier warning: scripts/tests/partial.js: 2 of 4 test(s) reach the ps process-identity probe at apps/store.js:14; the verifier sandbox denies exec of /bin/ps (spawn EPERM), so those tests will fail there — drop the suite from testCommand and run it in the primary',
+      'verifier blocker: scripts/tests/partial.js: 2 of 4 test(s) reach the ps process-identity probe at apps/store.js:14; the verifier sandbox denies exec of /bin/ps (spawn EPERM), so those tests are certain to fail there — drop the suite from testCommand and run it in the primary checkout, or pass acceptVerifierBlockers: true to start anyway',
     ),
     lines.join('\n'),
   );
 });
 
-test('the process-inspection-tests warning stands alone when no suite has every test reaching the probe', (t) => {
+test('the process-inspection-tests blocker stands alone when no suite has every test reaching the probe', (t) => {
   const { root } = partialFixture(t);
   const result = preflightVerifier({ repoPath: root, testCommand: 'node scripts/test-runner.js partial.js none.js' });
-  assert.equal(result.blocking, undefined);
-  assert.equal(result.status, 'warning');
+  assert.equal(result.status, 'blocking');
   assert.deepEqual(
-    result.warnings.filter((warning) => warning.code === 'process-inspection-tests').map(({ path, tests, of }) => ({ path, tests, of })),
-    [{ path: 'scripts/tests/partial.js', tests: 2, of: 4 }],
+    result.blocking.map(({ code, path, tests, of }) => ({ code, path, tests, of })),
+    [{ code: 'process-inspection-tests', path: 'scripts/tests/partial.js', tests: 2, of: 4 }],
   );
   // A suite no test of which reaches the probe gets neither a blocker nor a tests warning.
   const none = preflightVerifier({ repoPath: root, testCommand: 'node scripts/test-runner.js none.js' });
@@ -1810,7 +1814,7 @@ test('a barrel that renames a re-export still carries the ps probe reach to the 
   });
   const result = preflightVerifier({ repoPath: root, testCommand: 'node scripts/test-runner.js partial.js none.js' });
   assert.deepEqual(
-    result.warnings.filter((warning) => warning.code === 'process-inspection-tests').map(({ path, tests, of }) => ({ path, tests, of })),
+    result.blocking.filter((finding) => finding.code === 'process-inspection-tests').map(({ path, tests, of }) => ({ path, tests, of })),
     [{ path: 'scripts/tests/partial.js', tests: 2, of: 4 }],
   );
 });

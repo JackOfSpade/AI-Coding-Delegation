@@ -887,6 +887,14 @@ const safeVerifyEnvironment = (value) =>
           : {}),
         ...(verifierFiles(value.excludes).length ? { excludes: verifierFiles(value.excludes) } : {}),
         ...(typeof value.narrowing === 'string' && value.narrowing.trim() ? { narrowing: value.narrowing.slice(0, 240) } : {}),
+        ...(value.kind === 'preexisting-unchanged' && Number.isSafeInteger(value.fixed) && value.fixed > 0
+          ? {
+              fixed: value.fixed,
+              ...(Number.isSafeInteger(value.snapshotFailures) && value.snapshotFailures >= value.fixed
+                ? { snapshotFailures: value.snapshotFailures }
+                : {}),
+            }
+          : {}),
         ...(value.kind === 'native-module-crash' && /^[A-Za-z0-9_.-]{1,120}$/.test(value.module) ? { module: value.module } : {}),
         ...(value.kind === 'native-module-crash' && /^[A-Za-z0-9_.-]{1,120}$/.test(value.nativeModule)
           ? { nativeModule: value.nativeModule }
@@ -2033,7 +2041,10 @@ export class JobManager {
           : (certainWarnings.length ? certainWarnings : (verifierPreflight?.warnings ?? [])).flatMap((warning) =>
               warning.path === 'testCommand' ? [] : warning.testFiles?.length ? warning.testFiles : [warning.path],
             );
-      const drop = [...new Set([...blockingFiles, ...failureFiles, ...warningFiles])];
+      // An export-only suite runs no tests, so narrowing its command is
+      // meaningless: keep the preflight's own suggestedTestCommand.
+      const exportOnly = (verifierPreflight?.blocking ?? []).some((finding) => finding.code === 'export-only-suite');
+      const drop = exportOnly ? [] : [...new Set([...blockingFiles, ...failureFiles, ...warningFiles])];
       const narrowed = drop.length
         ? narrowTestCommand({ repoPath, testCommand: input.testCommand, denyRead: input.denyRead, files: drop })
         : undefined;
@@ -3779,6 +3790,11 @@ export class JobManager {
     }
     const durationWarnings = await this.#durationWarnings(job, verify, baselineRun);
     if (durationWarnings.length) verify = { ...verify, durationWarnings };
+    // A PASS that printed nothing may have run no test at all (a file that only
+    // exports its tests runs nothing when executed directly): flag it, never
+    // change the verdict.
+    if (verify.verdict === 'PASS' && `${String(verify.result?.stdout ?? '')}${String(verify.result?.stderr ?? '')}`.trim() === '')
+      verify = { ...verify, silentPass: true };
     // A policy-only verifier can report a verified result only after the
     // caller explicitly opted into it, but can never authorize another model
     // turn. Unknown/missing result.sandbox fails closed for repair as well.
@@ -3885,10 +3901,17 @@ export class JobManager {
             });
             verify = { ...verify, baseline };
             const shown = failing.slice(0, 3).map((name) => (name.length > 60 ? `${name.slice(0, 59)}…` : name));
+            const fixed = Number.isSafeInteger(decision.fixed) && decision.fixed > 0 ? decision.fixed : 0;
+            const snapshotFailures = Number.isSafeInteger(baseline?.baseline?.failures) ? baseline.baseline.failures : undefined;
+            const fixedNote =
+              fixed > 0 && snapshotFailures !== undefined
+                ? `; this job fixed ${fixed} of the ${snapshotFailures} failure(s) the untouched start snapshot had and added none`
+                : '';
             environment = {
               kind: 'preexisting-unchanged',
               failingTests: failing.slice(0, 64),
-              detail: `${failing.length} failing test(s), none changed by this job, fail identically on the untouched start snapshot (${shown.join('; ')}${failing.length > shown.length ? '; …' : ''}); a repair round cannot fix them: check them in the primary checkout`,
+              detail: `${failing.length} failing test(s), none changed by this job, fail identically on the untouched start snapshot (${shown.join('; ')}${failing.length > shown.length ? '; …' : ''}); a repair round cannot fix them: check them in the primary checkout${fixedNote}`,
+              ...(fixedNote ? { fixed, snapshotFailures } : {}),
             };
           }
         }

@@ -1425,3 +1425,69 @@ test('standard mode: when every suite the command names fails, the narrowing rea
     h.finish();
   }
 });
+
+// The three harness runs below share nothing, so they run concurrently and add
+// about one harness's time to this long file instead of three.
+test.describe('standard mode: fixed-failure and silent-PASS reporting', { concurrency: true }, () => {
+  test.it('standard mode: a preexisting-unchanged job that fixed some snapshot failures says so and keeps the counts', async () => {
+    const snapshot = [...OLD, 'suite > gone C'];
+    const h = await harness({ repo: withTestFile(), verify: (call) => spec(call.isResult ? OLD : snapshot) });
+    try {
+      const started = await start(h, { verifierMode: 'standard', maxRepairRounds: 1 });
+      const done = await h.m.wait(started.jobId, { timeoutSec: TIMEOUT_SEC });
+      assert.equal(done.status, 'VERIFY_ENV_FAILED');
+      const job = await h.m.store.get(started.jobId);
+      assert.equal(job.verifyEnvironment.kind, 'preexisting-unchanged');
+      assert.equal(job.verifyEnvironment.fixed, 1);
+      assert.equal(job.verifyEnvironment.snapshotFailures, 3);
+      assert.ok(
+        job.verifyEnvironment.detail.endsWith('; this job fixed 1 of the 3 failure(s) the untouched start snapshot had and added none'),
+      );
+      assert.equal(done.verifyEnvironment.fixed, 1);
+      assert.equal(done.verifyEnvironment.snapshotFailures, 3);
+      assert.ok(
+        done.report.includes(
+          'This job fixed 1 of the 3 failing test(s) on the start snapshot and added no new failure; the 2 still failing were already failing before it.',
+        ),
+      );
+    } finally {
+      h.finish();
+    }
+  });
+
+  const SILENT_WARNING = 'verify warning: the testCommand exited 0 with no output';
+  const passRun = (stdout, stderr = '') => ({
+    command: 'verify',
+    verdict: 'PASS',
+    result: { code: 0, sandbox: 'macos', durationMs: 7, stdout, stderr },
+  });
+
+  test.it('standard mode: a PASS with no output is flagged silentPass and the report warns; the status is unchanged', async () => {
+    const h = await harness({ verify: () => passRun('  \n', '\n') });
+    try {
+      const started = await start(h, { verifierMode: 'standard' });
+      const done = await h.m.wait(started.jobId, { timeoutSec: TIMEOUT_SEC });
+      assert.equal(done.status, 'DONE_VERIFIED');
+      const job = await h.m.store.get(started.jobId);
+      assert.equal(job.verify.verdict, 'PASS');
+      assert.equal(job.verify.silentPass, true);
+      assert.ok(done.report.split('\n').some((line) => line.startsWith(`${SILENT_WARNING}, so no test may have run`)));
+    } finally {
+      h.finish();
+    }
+  });
+
+  test.it('standard mode: a PASS with output carries no silentPass flag and no warning', async () => {
+    const h = await harness({ verify: () => passRun('# pass 2\n') });
+    try {
+      const started = await start(h, { verifierMode: 'standard' });
+      const done = await h.m.wait(started.jobId, { timeoutSec: TIMEOUT_SEC });
+      assert.equal(done.status, 'DONE_VERIFIED');
+      const job = await h.m.store.get(started.jobId);
+      assert.equal(job.verify.silentPass, undefined);
+      assert.equal(done.report.split('\n').filter((line) => line.startsWith('verify warning:')).length, 0);
+    } finally {
+      h.finish();
+    }
+  });
+});

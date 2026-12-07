@@ -101,17 +101,22 @@ test('a suite whose every test reaches a ps probe refuses the start before any j
       /verifier blocker: test\/lease\.test\.mjs: this suite cannot pass in the verifier/,
     );
     await h.manager.cancel(accepted.jobId);
-    // A suite with a test that never reaches the probe is only a warning.
+    // A suite with a test that never reaches the probe is a process-inspection-tests blocker too.
     write(
       join(h.repo, 'test/mixed.test.mjs'),
       "import test from 'node:test';\nimport { acquireMutationLease } from '../lib/index.mjs';\ntest('a', async () => {\n  await acquireMutationLease(1);\n});\ntest('b', () => {});\n",
     );
-    const mixed = await h.manager.start(
-      { repoPath: h.repo, task: 'w', ownedPaths: ['src/**'], testCommand: 'node --test test/mixed.test.mjs' },
-      { launch: false },
+    const mixedRequest = { repoPath: h.repo, task: 'w', ownedPaths: ['src/**'], testCommand: 'node --test test/mixed.test.mjs' };
+    await assert.rejects(
+      () => h.manager.start(mixedRequest, { launch: false }),
+      (error) => {
+        assert.match(error.message, /test\/mixed\.test\.mjs: 1 of 2 test\(s\) reach the ps process-identity probe/);
+        return true;
+      },
     );
-    assert.equal(mixed.verifierPreflight.status, 'warning');
-    assert.equal(mixed.verifierPreflight.counts.blocking, 0);
+    const mixed = await h.manager.start({ ...mixedRequest, acceptVerifierBlockers: true }, { launch: false });
+    assert.equal(mixed.verifierPreflight.status, 'blocking');
+    assert.equal(mixed.verifierPreflight.counts.blocking, 1);
     await h.manager.cancel(mixed.jobId);
   } finally {
     cleanup(h.repo);
@@ -133,18 +138,25 @@ test('a partial-reach ps probe drops only that suite from a runner command at st
       join(h.repo, 'scripts/test-runner.js'),
       "import patches from './tests/patches.js';\nimport writes from './tests/writes.js';\nimport diagnostics from './tests/diagnostics.js';\nconst wanted = process.argv.slice(2);\nconst suites = { 'patches.js': patches, 'writes.js': writes, 'diagnostics.js': diagnostics };\nfor (const name of wanted) for (const test of suites[name]) await test.run();\n",
     );
-    const started = await h.manager.start(
-      {
-        repoPath: h.repo,
-        task: 'w',
-        ownedPaths: ['src/**'],
-        testCommand: 'node scripts/test-runner.js writes.js patches.js diagnostics.js',
+    const request = {
+      repoPath: h.repo,
+      task: 'w',
+      ownedPaths: ['src/**'],
+      testCommand: 'node scripts/test-runner.js writes.js patches.js diagnostics.js',
+    };
+    await assert.rejects(
+      () => h.manager.start(request, { launch: false }),
+      (error) => {
+        assert.match(error.message, /scripts\/tests\/patches\.js/);
+        assert.match(error.message, /2 of 3 test\(s\)/);
+        assert.match(error.message, /node scripts\/test-runner\.js writes\.js diagnostics\.js/);
+        return true;
       },
-      { launch: false },
     );
+    const started = await h.manager.start({ ...request, acceptVerifierBlockers: true }, { launch: false });
     const preflight = started.verifierPreflight;
-    assert.equal(preflight.status, 'warning');
-    assert.equal(preflight.counts.blocking, 0);
+    assert.equal(preflight.counts.blocking, 1);
+    assert.equal(preflight.blockersAccepted, true);
     const finding = preflight.findings.find((entry) => entry.code === 'process-inspection-tests');
     assert.equal(finding.path, 'scripts/tests/patches.js');
     assert.equal(finding.probe, 'apps/store.js');
@@ -153,6 +165,55 @@ test('a partial-reach ps probe drops only that suite from a runner command at st
     assert.deepEqual(preflight.drop, ['scripts/tests/patches.js']);
     assert.equal(preflight.suggestedTestCommand, 'node scripts/test-runner.js writes.js diagnostics.js');
     await h.manager.cancel(started.jobId);
+  } finally {
+    cleanup(h.repo);
+  }
+});
+
+test('a testCommand that runs an export-only suite directly is refused at start and names the project runner command', async () => {
+  const h = await harness();
+  try {
+    write(
+      join(h.repo, 'package.json'),
+      `${JSON.stringify({ type: 'module', scripts: { 'test:unit': 'node --import ./scripts/register.mjs scripts/test-runner.js' } })}\n`,
+    );
+    write(join(h.repo, 'scripts/register.mjs'), 'export {};\n');
+    write(join(h.repo, 'scripts/tests/base64.js'), "export default [\n  { name: 'a', run() {} },\n  { name: 'b', run() {} },\n];\n");
+    write(
+      join(h.repo, 'scripts/test-runner.js'),
+      "import base64 from './tests/base64.js';\nconst suites = { 'base64.js': base64 };\nfor (const name of process.argv.slice(2)) for (const test of suites[name]) await test.run();\n",
+    );
+    const runner = 'node --import ./scripts/register.mjs scripts/test-runner.js scripts/tests/base64.js';
+    await assert.rejects(
+      h.manager.start(
+        { repoPath: h.repo, task: 'w', ownedPaths: ['src/**'], testCommand: 'node scripts/tests/base64.js' },
+        { launch: false },
+      ),
+      (error) => {
+        assert.ok(error.message.startsWith('verifier preflight refused the start: A testCommand that runs only export-only test files'));
+        assert.ok(error.message.includes(`run it through the project runner: \`${runner}\``), error.message);
+        return true;
+      },
+    );
+    const started = await h.manager.start(
+      { repoPath: h.repo, task: 'w', ownedPaths: ['src/**'], testCommand: 'node scripts/tests/base64.js', acceptVerifierBlockers: true },
+      { launch: false },
+    );
+    const preflight = started.verifierPreflight;
+    assert.equal(preflight.counts.blocking, 1);
+    assert.equal(preflight.blockersAccepted, true);
+    // The start-time narrowing is skipped: the suggestion is the runner command, not a dropped file list.
+    assert.equal(preflight.suggestedTestCommand, runner);
+    assert.equal(preflight.drop, undefined);
+    assert.deepEqual(
+      { code: preflight.findings[0].code, suite: preflight.findings[0].suite, command: preflight.findings[0].command },
+      { code: 'export-only-suite', suite: 'scripts/tests/base64.js', command: runner },
+    );
+    await h.manager.cancel(started.jobId);
+    // The runner command itself is accepted with no export-only blocker.
+    const fixed = await h.manager.start({ repoPath: h.repo, task: 'w', ownedPaths: ['src/**'], testCommand: runner }, { launch: false });
+    assert.equal(fixed.verifierPreflight.counts.blocking, 0);
+    await h.manager.cancel(fixed.jobId);
   } finally {
     cleanup(h.repo);
   }

@@ -1370,6 +1370,10 @@ test('a no-id server listing does not bind its incidental cwd as a repository', 
     runnerArgumentNarrowing: true,
     verifierRandomDevice: true,
     verifierImportCause: true,
+    exportOnlySuiteBlocking: true,
+    processInspectionTestsBlocking: true,
+    silentPassWarning: true,
+    preexistingFixedCount: true,
   });
   assert.match(result.health.server.buildHash, /^sha256:[0-9a-f]{64}$/);
   assert.match(result.health.server.skillHash, /^sha256:[0-9a-f]{64}$/);
