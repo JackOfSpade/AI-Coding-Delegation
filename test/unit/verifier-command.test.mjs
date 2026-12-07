@@ -14,6 +14,13 @@ for (const command of [
   '"/opt/my tools/tsx" check.ts',
   "'npx' 'tsx' check.ts",
   'npx tsx watch check.ts',
+  // Chained commands: every segment is checked, not only the first.
+  'npx tsc --noEmit && npx tsx --test tests/a.test.ts tests/b.test.ts',
+  'npx tsc --noEmit&&npx tsx --test x.ts',
+  'npm run build; tsx check.ts',
+  'false || npx -y tsx@4.23.15 check.ts',
+  'cat list | tsx check.ts',
+  'npx tsc --noEmit\nNODE_ENV=test npx tsx check.ts',
 ]) {
   test(`tsx verifier preflight refuses ${command}`, () => {
     assert.equal(isTsxCliCommand(command), true);
@@ -35,6 +42,13 @@ test('tsx preflight allows loader commands, wrappers and ordinary mentions witho
     'npx tsx-other check.ts',
     'npx prettier tsx',
     'tsx-check test',
+    'npx tsc --noEmit && node --import tsx --test tests/a.test.ts',
+    'echo "a && npx tsx b"',
+    "echo 'x; tsx y'",
+    'echo a \\; tsx b',
+    'npm test && echo npx tsx',
+    'node --import tsx --test a.ts || true',
+    'npx tsc --noEmit && echo "unterminated',
     undefined,
   ]) {
     assert.equal(isTsxCliCommand(command), false, String(command));

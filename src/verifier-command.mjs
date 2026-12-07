@@ -40,9 +40,43 @@ function commandWords(command) {
   return words;
 }
 
+// Split at unquoted command separators (&&, ||, ;, |, & and newlines) so each
+// chained command is checked, not only the first. Quote and backslash rules
+// match commandWords; an unterminated quote or trailing backslash returns null.
+function commandSegments(command) {
+  const segments = [];
+  let segment = '',
+    quote = '';
+  for (let index = 0; index < command.length; index++) {
+    const char = command[index];
+    if (char === '\\' && quote !== "'") {
+      if (index + 1 >= command.length) return null;
+      segment += char + command[++index];
+    } else if (quote) {
+      if (char === quote) quote = '';
+      segment += char;
+    } else if (char === "'" || char === '"') {
+      quote = char;
+      segment += char;
+    } else if (/[;&|\n]/.test(char)) {
+      segments.push(segment);
+      segment = '';
+    } else {
+      segment += char;
+    }
+  }
+  if (quote) return null;
+  segments.push(segment);
+  return segments;
+}
+
 export function isTsxCliCommand(command) {
   if (typeof command !== 'string') return false;
-  const words = commandWords(command);
+  const segments = commandSegments(command);
+  return segments !== null && segments.some((segment) => isTsxCliSegment(commandWords(segment)));
+}
+
+function isTsxCliSegment(words) {
   while (words[0] && /^[A-Za-z_][A-Za-z0-9_]*=/.test(words[0])) words.shift();
   if (words[0] === 'env') {
     words.shift();

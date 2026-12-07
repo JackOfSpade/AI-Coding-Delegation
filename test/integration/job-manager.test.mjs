@@ -3337,6 +3337,14 @@ test('direct JobManager starts cannot bypass tsx CLI preflight', async () => {
   );
 });
 
+test('direct JobManager starts refuse a tsx CLI in a chained testCommand segment', async () => {
+  const m = new JobManager({ store: { create: async () => assert.fail('must not create a job') } });
+  await assert.rejects(
+    () => m.start({ task: 'x', ownedPaths: ['src/**'], testCommand: 'npx tsc --noEmit && npx tsx --test tests/a.test.ts' }),
+    (error) => error.code === 'E_VERIFIER_TSX_CLI' && error.message.includes('node --import tsx'),
+  );
+});
+
 test('start echoes persisted static verifier warnings before the worker is launched', async (t) => {
   const repo = makeRepo();
   t.after(() => cleanup(repo));
