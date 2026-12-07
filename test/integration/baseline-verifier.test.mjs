@@ -1491,3 +1491,196 @@ test.describe('standard mode: fixed-failure and silent-PASS reporting', { concur
     }
   });
 });
+
+// A hard-coded /tmp mkdtemp denial in the failure output classifies the run
+// temp-dir-denied before the snapshot comparison is considered.
+const TEMP_DENIAL = "Error: EPERM: operation not permitted, mkdtemp '/tmp/job-run-staging-abc'\n";
+const TEMP_SUFFIX = '; their failures are temp-dir-denied (hard-coded system temp path)';
+const TEMP_ADVICE_SENTENCE =
+  'Hard-coded /tmp is not writable in the verifier; tests must use os.tmpdir()/$TMPDIR and forward the environment to child processes.';
+
+test('standard mode: temp-dir-denied failures that are unchanged and identical on the snapshot end preexisting-unchanged with the cause, tolerate names and fixed count', async () => {
+  const snapshot = [...OLD, 'suite > gone C'];
+  const h = await harness({ repo: withTestFile(), verify: (call) => spec(call.isResult ? OLD : snapshot, 1, TEMP_DENIAL) });
+  try {
+    const started = await start(h, { verifierMode: 'standard', maxRepairRounds: 1 });
+    const done = await h.m.wait(started.jobId, { timeoutSec: TIMEOUT_SEC });
+    assert.equal(done.status, 'VERIFY_ENV_FAILED');
+    const job = await h.m.store.get(started.jobId);
+    assert.equal(job.verifyEnvironment.kind, 'preexisting-unchanged');
+    assert.equal(job.verifyEnvironment.cause, 'temp-dir-denied');
+    assert.deepEqual(job.verifyEnvironment.tolerate, OLD);
+    assert.equal(job.verifyEnvironment.fixed, 1);
+    assert.equal(job.verifyEnvironment.snapshotFailures, 3);
+    assert.ok(job.verifyEnvironment.detail.endsWith(TEMP_SUFFIX));
+    assert.equal(done.verifyEnvironment.cause, 'temp-dir-denied');
+    assert.deepEqual(done.verifyEnvironment.tolerate, OLD);
+    assert.equal(h.workers.length, 1, 'no repair round is spent');
+    assert.equal(snapshotCalls(h).length, 1);
+    assert.ok(done.report.includes(TEMP_ADVICE_SENTENCE));
+    assert.ok(
+      done.report.includes(
+        'This job fixed 1 of the 3 failing test(s) on the start snapshot and added no new failure; the 2 still failing were already failing before it.',
+      ),
+    );
+    assert.ok(
+      done.report.includes(
+        ' Or apply with applyThenVerify `verify` and applyThenVerifyTolerate ["suite > old A", "suite > old B"] after confirming they fail only on the hard-coded temp path.',
+      ),
+    );
+  } finally {
+    h.finish();
+  }
+});
+
+test('standard mode: temp-dir-denied failures in a test the job edited stay temp-dir-denied', async () => {
+  const h = await harness({ repo: withTestFile(), verify: () => spec(OLD, 1, TEMP_DENIAL), worker: editOldA });
+  try {
+    const started = await start(h, { verifierMode: 'standard', maxRepairRounds: 1 });
+    const done = await h.m.wait(started.jobId, { timeoutSec: TIMEOUT_SEC });
+    assert.equal(done.status, 'VERIFY_ENV_FAILED');
+    const job = await h.m.store.get(started.jobId);
+    assert.equal(job.verifyEnvironment.kind, 'temp-dir-denied');
+    assert.equal(job.verifyEnvironment.cause, undefined);
+    assert.equal(job.verifyEnvironment.tolerate, undefined);
+    assert.ok(!job.verifyEnvironment.detail.endsWith(TEMP_SUFFIX));
+    assert.equal(done.verifyEnvironment.kind, 'temp-dir-denied');
+  } finally {
+    h.finish();
+  }
+});
+
+// ✗ lines are not a format the builtin collector reads, unlike `FAIL <name>` (go).
+const CUSTOM_TEMPLATES = { failureLine: '✗ {file} › {name}', summaryLine: '[TEST RUNNER] {passed} passed, {failed} failed' };
+const customRun = (extra = '') => ({
+  command: 'verify',
+  verdict: 'FAIL',
+  result: {
+    code: 1,
+    sandbox: 'macos',
+    durationMs: 7,
+    stdout: `✗ src/t.test.mjs › old A\n✗ src/t.test.mjs › old B\n${extra}[TEST RUNNER] 5 passed, 2 failed\n`,
+    stderr: '',
+  },
+});
+
+test('standard mode: an unparsed custom runner with no repo testOutput records the suggested testOutput on the environment and in the report', async () => {
+  const h = await harness({ repo: withTestFile(), verify: () => customRun(TEMP_DENIAL) });
+  try {
+    const started = await start(h, { verifierMode: 'standard', maxRepairRounds: 1 });
+    const done = await h.m.wait(started.jobId, { timeoutSec: TIMEOUT_SEC });
+    assert.equal(done.status, 'VERIFY_ENV_FAILED');
+    const job = await h.m.store.get(started.jobId);
+    assert.equal(job.verifyEnvironment.kind, 'temp-dir-denied');
+    assert.deepEqual(job.verifyEnvironment.testOutputSuggestion, CUSTOM_TEMPLATES);
+    assert.deepEqual(done.verifyEnvironment.testOutputSuggestion, CUSTOM_TEMPLATES);
+    assert.ok(
+      done.report.includes(
+        `adding "testOutput": {"failureLine": "✗ {file} › {name}", "summaryLine": "[TEST RUNNER] {passed} passed, {failed} failed"} to .offload.json would let applyThenVerifyTolerate (and the pre-existing comparison) name its failures.`,
+      ),
+    );
+  } finally {
+    h.finish();
+  }
+});
+
+test('standard mode: with a repo .offload.json testOutput, a custom runner is compared and classified preexisting-unchanged', async () => {
+  const repo = withTestFile();
+  write(join(repo, '.offload.json'), JSON.stringify({ testOutput: CUSTOM_TEMPLATES }));
+  git(repo, ['add', '.']);
+  git(repo, ['commit', '-m', 'testOutput']);
+  const h = await harness({ repo, verify: () => customRun(TEMP_DENIAL) });
+  try {
+    const started = await start(h, { verifierMode: 'standard', maxRepairRounds: 1 });
+    const done = await h.m.wait(started.jobId, { timeoutSec: TIMEOUT_SEC });
+    assert.equal(done.status, 'VERIFY_ENV_FAILED');
+    const job = await h.m.store.get(started.jobId);
+    assert.equal(job.verifyEnvironment.kind, 'preexisting-unchanged');
+    assert.equal(job.verifyEnvironment.cause, 'temp-dir-denied');
+    assert.equal(job.verifyEnvironment.testOutputSuggestion, undefined, 'the repo already sets testOutput');
+    assert.equal(snapshotCalls(h).length, 1, 'the snapshot was run and compared');
+    assert.equal(h.workers.length, 1);
+  } finally {
+    h.finish();
+  }
+});
+
+// The incident's runner shape: `FAIL <file> :: <name>:` plus a bracketed summary.
+const INCIDENT_TEMPLATES = { failureLine: 'FAIL {file} :: {name}:', summaryLine: '[TEST RUNNER] {passed} passed, {failed} failed' };
+const incidentRun = (extra = '') => ({
+  command: 'verify',
+  verdict: 'FAIL',
+  result: {
+    code: 1,
+    sandbox: 'macos',
+    durationMs: 7,
+    stdout: `FAIL src/t.test.mjs :: old A:\nFAIL src/t.test.mjs :: old B:\n${extra}[TEST RUNNER] 5 passed, 2 failed\n`,
+    stderr: '',
+  },
+});
+const INCIDENT_NAMES = ['src/t.test.mjs :: old A', 'src/t.test.mjs :: old B'];
+
+test('standard mode: the incident runner output without repo testOutput gets the exact suggested templates', async () => {
+  const h = await harness({ repo: withTestFile(), verify: () => incidentRun(TEMP_DENIAL) });
+  try {
+    const started = await start(h, { verifierMode: 'standard', maxRepairRounds: 1 });
+    const done = await h.m.wait(started.jobId, { timeoutSec: TIMEOUT_SEC });
+    assert.equal(done.status, 'VERIFY_ENV_FAILED');
+    const job = await h.m.store.get(started.jobId);
+    assert.equal(job.verifyEnvironment.kind, 'temp-dir-denied');
+    assert.deepEqual(job.verifyEnvironment.testOutputSuggestion, INCIDENT_TEMPLATES);
+    assert.ok(
+      done.report.includes(
+        `adding "testOutput": {"failureLine": "FAIL {file} :: {name}:", "summaryLine": "[TEST RUNNER] {passed} passed, {failed} failed"} to .offload.json would let applyThenVerifyTolerate (and the pre-existing comparison) name its failures.`,
+      ),
+    );
+  } finally {
+    h.finish();
+  }
+});
+
+test('standard mode: the incident runner with a repo testOutput and a /tmp denial is preexisting-unchanged with the temp-dir cause and tolerate names', async () => {
+  const repo = withTestFile();
+  write(join(repo, '.offload.json'), JSON.stringify({ testOutput: INCIDENT_TEMPLATES }));
+  git(repo, ['add', '.']);
+  git(repo, ['commit', '-m', 'incident testOutput']);
+  const h = await harness({ repo, verify: () => incidentRun(TEMP_DENIAL) });
+  try {
+    const started = await start(h, { verifierMode: 'standard', maxRepairRounds: 1 });
+    const done = await h.m.wait(started.jobId, { timeoutSec: TIMEOUT_SEC });
+    assert.equal(done.status, 'VERIFY_ENV_FAILED');
+    const job = await h.m.store.get(started.jobId);
+    assert.equal(job.verifyEnvironment.kind, 'preexisting-unchanged');
+    assert.equal(job.verifyEnvironment.cause, 'temp-dir-denied');
+    assert.deepEqual(job.verifyEnvironment.tolerate, INCIDENT_NAMES);
+    assert.equal(job.verifyEnvironment.testOutputSuggestion, undefined);
+    assert.equal(snapshotCalls(h).length, 1);
+    assert.equal(h.workers.length, 1);
+    assert.ok(
+      done.report.includes(
+        ' Or apply with applyThenVerify `verify` and applyThenVerifyTolerate ["src/t.test.mjs :: old A", "src/t.test.mjs :: old B"] after confirming they fail only on the hard-coded temp path.',
+      ),
+    );
+  } finally {
+    h.finish();
+  }
+});
+
+test('standard mode: the incident runner with a repo testOutput and no sandbox denial is compared as preexisting-unchanged', async () => {
+  const repo = withTestFile();
+  write(join(repo, '.offload.json'), JSON.stringify({ testOutput: INCIDENT_TEMPLATES }));
+  git(repo, ['add', '.']);
+  git(repo, ['commit', '-m', 'incident testOutput']);
+  const h = await harness({ repo, verify: () => incidentRun() });
+  try {
+    const started = await start(h, { verifierMode: 'standard', maxRepairRounds: 1 });
+    const done = await h.m.wait(started.jobId, { timeoutSec: TIMEOUT_SEC });
+    assert.equal(done.status, 'VERIFY_ENV_FAILED');
+    const job = await h.m.store.get(started.jobId);
+    assert.equal(job.verifyEnvironment.kind, 'preexisting-unchanged');
+    assert.equal(job.verifyEnvironment.cause, undefined);
+    assert.deepEqual(job.verifyEnvironment.tolerate, INCIDENT_NAMES);
+  } finally {
+    h.finish();
+  }
+});

@@ -414,7 +414,6 @@ test('report advertises continue and repair only while the server would accept t
   for (const blocked of [
     { rounds: 2 },
     { budgetFinishRecovery: 'consumed' },
-    { cappedFinishRecovery: 'queued' },
     { cappedFinishRecovery: 'consumed' },
     { verify: { verdict: 'FAIL', result: { code: 1, sandbox: 'policy-only' } } },
   ]) {
@@ -423,6 +422,10 @@ test('report advertises continue and repair only while the server would accept t
     assert.match(report, /next: .*apply/, 'apply stays available: it does not need a worker round');
   }
   assert.match(compactReport({ ...base, cappedFinishRecovery: 'settled' }), /next: .*continue/);
+  // An unsent queued recovery at a BUDGET stop can be resumed by continuation, never by a repair.
+  const queued = compactReport({ ...base, cappedFinishRecovery: 'queued' });
+  assert.match(queued, /next: .*continue/);
+  assert.doesNotMatch(queued, /next: .*\brepair\b/);
 });
 test('report never advertises repair once a cumulative cap is spent, but still offers continue and apply', () => {
   const base = {
@@ -1552,7 +1555,6 @@ test('cap stop reports explain unsafe continuation before proposing a cap increa
     for (const state of [
       { budgetFinishRecovery: 'queued' },
       { budgetFinishRecovery: 'consumed' },
-      { cappedFinishRecovery: 'queued' },
       { cappedFinishRecovery: 'consumed' },
       { transcriptReplayable: false },
     ]) {
@@ -2082,4 +2084,78 @@ test('a preexisting-unchanged report says how many snapshot failures the job fix
     const absent = compactReport(job({}), { detail });
     assert.doesNotMatch(absent, /This job fixed/);
   }
+});
+
+const TEMP_DIR_SENTENCE =
+  'Hard-coded /tmp is not writable in the verifier; tests must use os.tmpdir()/$TMPDIR and forward the environment to child processes. For a suite with such pre-existing failures, start with verifierMode "baseline-diff".';
+const SUGGESTION = { failureLine: 'FAIL {file} :: {name}:', summaryLine: '[TEST RUNNER] {passed} passed, {failed} failed' };
+const SUGGESTION_JSON =
+  '"testOutput": {"failureLine": "FAIL {file} :: {name}:", "summaryLine": "[TEST RUNNER] {passed} passed, {failed} failed"}';
+
+test('a preexisting-unchanged temp-dir-denied environment reports the temp-dir advice, the fixed count and the tolerate command', () => {
+  const verifyEnvironment = {
+    kind: 'preexisting-unchanged',
+    cause: 'temp-dir-denied',
+    detail: '2 failing test(s) fail identically',
+    fixed: 1,
+    snapshotFailures: 3,
+    tolerate: ['scripts/tests/a.js :: stages a run', 'scripts/tests/a.js :: cleans up'],
+  };
+  const job = { id: 'oj-temp', status: 'VERIFY_ENV_FAILED', testCommand: 'node scripts/test-runner.js', verifyEnvironment };
+  for (const detail of ['compact', 'full']) {
+    const report = compactReport(job, { detail });
+    assert.ok(report.includes(` ${TEMP_DIR_SENTENCE}`), 'temp-dir advice sentence');
+    assert.ok(
+      report.includes(
+        ' This job fixed 1 of the 3 failing test(s) on the start snapshot and added no new failure; the 2 still failing were already failing before it.',
+      ),
+      'fixed count sentence',
+    );
+    assert.ok(
+      report.includes(
+        ' Or apply with applyThenVerify `node scripts/test-runner.js` and applyThenVerifyTolerate ["scripts/tests/a.js :: stages a run", "scripts/tests/a.js :: cleans up"] after confirming they fail only on the hard-coded temp path.',
+      ),
+      'tolerate sentence',
+    );
+  }
+  const withoutCause = compactReport({ ...job, verifyEnvironment: { ...verifyEnvironment, cause: undefined, tolerate: undefined } });
+  assert.ok(!withoutCause.includes(TEMP_DIR_SENTENCE));
+  assert.ok(!withoutCause.includes('applyThenVerifyTolerate ['));
+  assert.ok(withoutCause.includes('This job fixed 1 of the 3 failing test(s)'));
+});
+
+test('a VERIFY_ENV_FAILED environment with a testOutputSuggestion names the .offload.json testOutput to add', () => {
+  const job = {
+    id: 'oj-suggest',
+    status: 'VERIFY_ENV_FAILED',
+    verifyEnvironment: { kind: 'temp-dir-denied', detail: 'mkdtemp denied', testOutputSuggestion: SUGGESTION },
+  };
+  const sentence = ` The runner's output is not a format Offload parses and .offload.json sets no testOutput; adding ${SUGGESTION_JSON} to .offload.json would let applyThenVerifyTolerate (and the pre-existing comparison) name its failures.`;
+  assert.ok(compactReport(job).includes(sentence));
+  const none = compactReport({ ...job, verifyEnvironment: { kind: 'temp-dir-denied', detail: 'mkdtemp denied' } });
+  assert.ok(!none.includes('"testOutput"'));
+});
+
+test('a rejected unparseable-output tolerance names the suggested testOutput, and only for that reason', () => {
+  const record = {
+    outcome: 'FAILED',
+    command: 'node scripts/test-runner.js',
+    exitCode: 1,
+    reverted: true,
+    toleranceRejected: 'unparseable-output',
+    toleranceSuggestion: SUGGESTION,
+  };
+  const report = compactReport({ id: 'oj-tol', status: 'DONE_UNVERIFIED', applyVerify: record });
+  assert.ok(
+    report.includes(
+      ` Tolerance not applied: unparseable-output. The runner's output is not a format Offload parses and .offload.json sets no testOutput; adding ${SUGGESTION_JSON} to .offload.json would let applyThenVerifyTolerate name its failures.`,
+    ),
+  );
+  const other = compactReport({
+    id: 'oj-tol2',
+    status: 'DONE_UNVERIFIED',
+    applyVerify: { ...record, toleranceRejected: 'untolerated-failures', toleranceUntolerated: ['x'] },
+  });
+  assert.ok(other.includes(' Tolerance not applied: untolerated-failures (failing tests you did not name: x).'));
+  assert.ok(!other.includes('"testOutput"'));
 });

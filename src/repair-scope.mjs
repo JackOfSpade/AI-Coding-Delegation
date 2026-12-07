@@ -16,6 +16,9 @@ export const PLUGIN_VERSION_MARKER = 'run npm run plugin:version';
 export const PLUGIN_VERSION_COMMAND = 'npm run plugin:version';
 export const PLUGIN_MANIFESTS = Object.freeze(['plugins/offload/plugin.json', 'plugins/offload/.codex-plugin/plugin.json']);
 
+/** The repository script `npm run plugin:version` runs; its presence marks a repo whose manifests carry a content version. */
+export const PLUGIN_VERSION_SCRIPT = 'scripts/plugin-version.mjs';
+
 export const SKILL_FILES = Object.freeze([
   'plugins/offload/skills/offload_economy/SKILL.md',
   'plugins/offload/skills/offload_premium/SKILL.md',
@@ -293,4 +296,23 @@ export function safeRepairSkipped(value) {
     ...(value.reason === 'skill-text' ? { missing } : {}),
     ...(value.reason === 'plugin-content-version' || value.reason === 'skill-text' ? { command: PLUGIN_VERSION_COMMAND } : {}),
   };
+}
+
+/**
+ * The plugin content-version manifests a write job owns implicitly: when the
+ * repository has the version script and both manifests, and the job owns a
+ * plugin artifact (anything under plugins/offload/, or a SKILL.md) but not the
+ * manifests, every edit it makes changes the content hash the manifests must
+ * carry. Without them in scope no worker round, and no verifier, can ever pass
+ * the content-version check. Empty when nothing is implied.
+ */
+export function impliedPluginManifests(repoPath, ownedPaths) {
+  const owned = (Array.isArray(ownedPaths) ? ownedPaths : []).filter((path) => typeof path === 'string' && path);
+  if (!owned.length || typeof repoPath !== 'string' || !repoPath) return [];
+  if (![PLUGIN_VERSION_SCRIPT, ...PLUGIN_MANIFESTS].every((path) => fileExists(join(repoPath, path)))) return [];
+  const missing = PLUGIN_MANIFESTS.filter((path) => !matchesAny(path, owned));
+  if (!missing.length) return [];
+  const ownsArtifact =
+    owned.some((pattern) => pattern.startsWith('plugins/offload/')) || SKILL_FILES.some((path) => matchesAny(path, owned));
+  return ownsArtifact ? missing : [];
 }

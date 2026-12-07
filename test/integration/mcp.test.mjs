@@ -124,6 +124,11 @@ test('MCP lists exact tools, initializes, pings and dispatches', async () => {
     processInspectionTestsBlocking: true,
     silentPassWarning: true,
     preexistingFixedCount: true,
+    preexistingTempDenied: true,
+    testOutputSuggestion: true,
+    pluginVersionRefresh: true,
+    queuedRecoveryContinue: true,
+    assertionRepairFromVerify: true,
   });
   assert.ok(
     values.some((value) => value.id === null && value.result?.tools),

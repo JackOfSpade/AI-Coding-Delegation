@@ -801,8 +801,13 @@ test(
       assert.equal(standard.verifierPreflight.blockersAccepted, true);
       const failed = await settled(mcp, standard.jobId, repo, { detail: 'full' });
       assert.equal(failed.status, 'VERIFY_ENV_FAILED', failed.report);
-      assert.equal(failed.verifyEnvironment.kind, 'temp-dir-denied');
+      // The hard-coded test is unchanged and fails identically on the start snapshot: pre-existing, with the
+      // temp-dir denial kept as its cause and its name offered for applyThenVerifyTolerate.
+      assert.equal(failed.verifyEnvironment.kind, 'preexisting-unchanged');
+      assert.equal(failed.verifyEnvironment.cause, 'temp-dir-denied');
+      assert.deepEqual(failed.verifyEnvironment.tolerate, ['hard-coded system temp']);
       assert.match(failed.report, /start with verifierMode "baseline-diff"/);
+      assert.match(failed.report, /applyThenVerifyTolerate \["hard-coded system temp"\]/);
       // The temp-dir test that honors TMPDIR passed inside the same run: only the hard-coded one failed.
       assert.match(failed.report, /^ {2}\| ✔ portable temp dir works \(/m);
       assert.match(failed.report, /^ {2}\| ✖ hard-coded system temp \(/m);
@@ -828,13 +833,13 @@ test(
       // The retrospective reads both outcomes off the real records: the environment failure is a finding, the
       // baseline-verified job (the real DONE_VERIFIED path) adds none, and a digest of it alone warrants no prompt.
       const retro = await mcp.call('offload_job', { repoPath: repo, include: 'retrospective' });
-      const env = retro.signals.find((signal) => signal.code === 'verify-env-failed:temp-dir-denied');
+      const env = retro.signals.find((signal) => signal.code === 'verify-env-failed:preexisting-unchanged');
       assert.deepEqual([env.job, env.attributable], [standard.jobId, true]);
-      assert.match(env.evidence, /VERIFY_ENV_FAILED \(temp-dir-denied\) after 2 turns, \$0\.24, /);
+      assert.match(env.evidence, /VERIFY_ENV_FAILED \(preexisting-unchanged\) after 2 turns, \$0\.24, /);
       assert.equal(retro.maintainerPromptWarranted, true);
       assert.deepEqual(
         retro.reasons.filter((reason) => !/stale/.test(reason)),
-        ['verify-env-failed:temp-dir-denied'],
+        ['verify-env-failed:preexisting-unchanged'],
       );
       assert.equal(retro.health.verifierTmp, 'writable');
       const clean = await mcp.call('offload_job', { repoPath: repo, include: 'retrospective', jobIds: [baseline.jobId] });

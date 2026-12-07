@@ -1,11 +1,11 @@
 import { budgetWarningLine } from './budget-outlook.mjs';
 import { outputCapLine } from './output-cap.mjs';
 import { scratchFilesLine } from './scratch-audit.mjs';
-import { continuationBlocker, promptCacheSummary } from './continuation.mjs';
+import { continuationBlocker, promptCacheSummary, queuedRecoveryResumable } from './continuation.mjs';
 import { verifierPreflightLines } from './verifier-preflight.mjs';
 import { redactText, stripTerminalControls } from './redact.mjs';
 import { TURN_SOURCES } from './budget-sizing.mjs';
-import { repairSkippedLine } from './repair-scope.mjs';
+import { PLUGIN_MANIFESTS, PLUGIN_VERSION_SCRIPT, repairSkippedLine } from './repair-scope.mjs';
 import {
   APPLY_ELIGIBLE_STATUSES,
   continuableFailure,
@@ -32,17 +32,18 @@ function nextActionLines(job, { reportMode, violations, files, continuationReaso
     !job.revertUncertain &&
     job.applied !== true;
   // The same gates JobManager.repair() enforces, so a report never advertises
-  // a next action the server will refuse.
-  const roundAvailable =
-    !continuationReason &&
+  // a next action the server will refuse. `continuationReason` is the
+  // continuation view (a queued, never-sent capped recovery may be continued);
+  // an ordinary repair appends defects, so it keeps the strict blocker; a named
+  // assertion pass starts a fresh conversation, so neither applies to it.
+  const roundBase =
     job.workspaceRetained !== true &&
     (job.rounds || 0) < (job.maxRepairRounds ?? 2) &&
-    job.budgetFinishRecovery === undefined &&
-    job.cappedFinishRecovery !== 'queued' &&
-    job.cappedFinishRecovery !== 'consumed' &&
     // An inconclusive baseline comparison is a failure no repair round can address.
     baseline?.status !== 'inconclusive' &&
     (!job.verify || job.verify?.result?.sandbox === 'macos');
+  const roundAvailable = roundBase && !continuationBlocker(job);
+  const continueAvailable = roundBase && !continuationReason;
   // The cumulative caps bind a repair (it is no way around a spent cap) but not
   // a continuation, which raises them.
   const budgetSpent =
@@ -61,14 +62,22 @@ function nextActionLines(job, { reportMode, violations, files, continuationReaso
     !repairSkippedLine(job.repairSkipped)
   )
     nextActions.push('repair');
+  // A server-run check named the failing assertion: a reverted applyThenVerify
+  // in the primary, or (when no ordinary repair round can run) the job's own
+  // sandboxed verifier.
+  const serverVerifyFailed =
+    job.verify?.verdict === 'FAIL' &&
+    job.verify?.result?.sandbox === 'macos' &&
+    ['VERIFY_FAILED', 'BUDGET', 'TIMEOUT', 'FAILED'].includes(job.status) &&
+    (!roundAvailable || budgetSpent);
   if (
     !reportMode &&
     mutationSettled &&
     !violations.length &&
-    roundAvailable &&
+    roundBase &&
     !job.assertionRepair &&
-    job.applyVerify?.outcome === 'FAILED' &&
-    job.applyVerify?.reverted === true
+    files.length > 0 &&
+    ((job.applyVerify?.outcome === 'FAILED' && job.applyVerify?.reverted === true) || serverVerifyFailed)
   )
     nextActions.push(
       'repair with assertionPaths [job-owned changed files] and defects [named assertions] ($0.50 fixed allowance, 6 turns; independent of prior maxUsd)',
@@ -84,7 +93,7 @@ function nextActionLines(job, { reportMode, violations, files, continuationReaso
     mutationSettled &&
     (capStop || continuableFailure(job)) &&
     (files.length || retryableTranscriptFailure(job)) &&
-    roundAvailable
+    continueAvailable
   ) {
     nextActions.push(!capStop && budgetSpent ? 'continue (extraTurns/extraUsd needed: the cumulative budget is spent)' : 'continue');
   }
@@ -164,6 +173,40 @@ function fixedAdvice(environmentFailure) {
   return ` This job fixed ${scalar(fixed)} of the ${scalar(total)} failing test(s) on the start snapshot and added no new failure; the ${scalar(total - fixed)} still failing were already failing before it.`;
 }
 
+const TEMP_DIR_ADVICE =
+  'Hard-coded /tmp is not writable in the verifier; tests must use os.tmpdir()/$TMPDIR and forward the environment to child processes. For a suite with such pre-existing failures, start with verifierMode "baseline-diff".';
+
+/** The applyThenVerify + applyThenVerifyTolerate advice for a preexisting-unchanged temp-dir failure with named tests. */
+function tolerateAdvice(job, environmentFailure) {
+  const names = Array.isArray(environmentFailure?.tolerate)
+    ? environmentFailure.tolerate.filter((name) => typeof name === 'string' && name).slice(0, 20)
+    : [];
+  if (
+    environmentFailure?.kind !== 'preexisting-unchanged' ||
+    !names.length ||
+    typeof job?.testCommand !== 'string' ||
+    !job.testCommand.trim()
+  )
+    return '';
+  return ` Or apply with applyThenVerify \`${scalar(job.testCommand).slice(0, 300)}\` and applyThenVerifyTolerate [${names.map((name) => JSON.stringify(scalar(name))).join(', ')}] after confirming they fail only on the hard-coded temp path.`;
+}
+
+/** The suggested .offload.json testOutput for a runner whose output Offload cannot parse. */
+function testOutputAdvice(suggestion, where) {
+  if (
+    !suggestion ||
+    typeof suggestion.failureLine !== 'string' ||
+    typeof suggestion.summaryLine !== 'string' ||
+    !suggestion.failureLine ||
+    !suggestion.summaryLine
+  )
+    return '';
+  const json = `"testOutput": {"failureLine": ${JSON.stringify(scalar(suggestion.failureLine).slice(0, 200))}, "summaryLine": ${JSON.stringify(scalar(suggestion.summaryLine).slice(0, 200))}}`;
+  return where === 'environment'
+    ? ` The runner's output is not a format Offload parses and .offload.json sets no testOutput; adding ${json} to .offload.json would let applyThenVerifyTolerate (and the pre-existing comparison) name its failures.`
+    : ` The runner's output is not a format Offload parses and .offload.json sets no testOutput; adding ${json} to .offload.json would let applyThenVerifyTolerate name its failures.`;
+}
+
 /** Advice for a verifier-environment failure, which is not a repair-able code failure. */
 function environmentLine(job, environmentFailure, { reportMode, primaryChecked, applyRunning }) {
   return !reportMode && isVerifierEnvironmentKind(environmentFailure?.kind)
@@ -173,7 +216,7 @@ function environmentLine(job, environmentFailure, { reportMode, primaryChecked, 
             ? ` The primary checkout's node_modules was not linked (${scalar(job.workspaceDependencies)}): install dependencies there.`
             : ' Either it is not installed in the primary checkout, it lives in a nested/workspace package outside the linked root node_modules, or the worker imported a package that does not exist (check the diff).'
           : environmentFailure.kind === 'temp-dir-denied'
-            ? ' Hard-coded /tmp is not writable in the verifier; tests must use os.tmpdir()/$TMPDIR and forward the environment to child processes. For a suite with such pre-existing failures, start with verifierMode "baseline-diff".'
+            ? ` ${TEMP_DIR_ADVICE}`
             : environmentFailure.kind === 'git-metadata-denied'
               ? ' pytest stat()ed the worktree .git pointer, which an older verifier sandbox denies. Rerun with --ignore=.git added to the pytest testCommand (or update Offload); this is not a code failure.'
               : environmentFailure.kind === 'git-config-denied'
@@ -187,11 +230,11 @@ function environmentLine(job, environmentFailure, { reportMode, primaryChecked, 
                     : environmentFailure.kind === 'loopback-denied'
                       ? ' A test bound a local TCP port, which the verifier sandbox denies unless verifier.allowLoopback is enabled in the Offload config. Run those suites in the primary checkout and give the next job a testCommand without them; do not have the worker rewrite the existing server fixtures.'
                       : environmentFailure.kind === 'preexisting-unchanged'
-                        ? `${fixedAdvice(environmentFailure)} Every failing test is one this job did not change and fails identically on the untouched start snapshot, so the failures are pre-existing or environmental, not caused by the worker: confirm them in the primary checkout, and give the next job a testCommand that excludes them or use verifierMode "baseline-diff".${narrowedAdvice(environmentFailure)}`
+                        ? `${fixedAdvice(environmentFailure)} Every failing test is one this job did not change and fails identically on the untouched start snapshot, so the failures are pre-existing or environmental, not caused by the worker: confirm them in the primary checkout, and give the next job a testCommand that excludes them or use verifierMode "baseline-diff".${environmentFailure.cause === 'temp-dir-denied' ? ` ${TEMP_DIR_ADVICE}` : ''}${narrowedAdvice(environmentFailure)}${tolerateAdvice(job, environmentFailure)}`
                         : environmentFailure.kind === 'sandbox-dominated'
                           ? " Most of the suite's child-process/Git fixtures cannot run in the verifier sandbox, so the runs are no evidence about the change: run that suite in the primary checkout, and give the next job a testCommand without those files."
                           : ''
-      }${
+      }${testOutputAdvice(environmentFailure?.testOutputSuggestion, 'environment')}${
         // An applyThenVerify run is already acting on this very advice.
         applyRunning || job.applied === true
           ? ''
@@ -237,11 +280,29 @@ export function compactReport(job, { detail = 'full', stall, spend } = {}) {
   const cacheLine = cache
     ? `prompt cache: ${(100 * cache.hitRate).toFixed(1)}% token hit rate (${cache.cacheHitTokens}/${cache.inputTokens} input tokens; ${cache.cacheWriteTokens} cache-write tokens)${cache.cacheHitTokens === 0 ? '; no cache hits reported; check provider cache requirements and prefix changes' : ''}`
     : '';
-  const continuationReason = continuationBlocker(job);
+  const continuationReason = continuationBlocker(job, { forContinuation: true });
   const continuationLine =
     !reportMode && ['BUDGET', 'TIMEOUT', 'FAILED'].includes(job.status) && continuationReason
       ? `continuation: BLOCKED — ${continuationReason}. Raising caps cannot fix this; review the retained diff or start a fresh job.`
-      : '';
+      : !reportMode && queuedRecoveryResumable(job)
+        ? 'continuation: the round stopped after queuing its one capped-output recovery request and before sending it (never billed); offload_continue with the cap that stopped it sends that exact request. It cannot carry a note, and an ordinary repair stays refused.'
+        : '';
+  const implied = (Array.isArray(job.impliedOwnedPaths) ? job.impliedOwnedPaths : []).filter((path) => PLUGIN_MANIFESTS.includes(path));
+  const refresh = job.pluginVersionRefresh;
+  const refreshCurrent = refresh && (refresh.round ?? 0) === (job.rounds || 0);
+  const pluginVersionLine =
+    reportMode || (!implied.length && !refreshCurrent)
+      ? ''
+      : [
+          implied.length ? `implied ownership: ${implied.map(scalar).join(', ')} (plugin content-version manifests)` : '',
+          refreshCurrent
+            ? refresh.status === 'failed'
+              ? `plugin version: \`node ${PLUGIN_VERSION_SCRIPT}\` FAILED in the worktree${Number.isInteger(refresh.exitCode) ? ` (exit ${scalar(refresh.exitCode)})` : ''} before verifying; the manifests were left as the worker made them`
+              : `plugin version: ${refresh.status === 'updated' ? 'manifests rewritten' : 'already current'} by \`node ${PLUGIN_VERSION_SCRIPT}\` in the worktree before verifying`
+            : '',
+        ]
+          .filter(Boolean)
+          .join('; ');
   const configured = job.configuredModel || job.model;
   const responseModel = job.responseModel && job.responseModel !== configured ? `response ${scalar(job.responseModel)}` : '';
   const cost =
@@ -450,6 +511,7 @@ export function compactReport(job, { detail = 'full', stall, spend } = {}) {
     environment,
     verifierEnvironment,
     repairSkippedLine(job.repairSkipped),
+    pluginVersionLine,
     autoExtensionLine(job.budgetSizing),
     appliedUnverified,
     applyVerify,
@@ -711,7 +773,7 @@ function applyVerifyLines(record, lean) {
           Array.isArray(record.toleranceUntolerated) && record.toleranceUntolerated.length
             ? ` (failing tests you did not name: ${record.toleranceUntolerated.slice(0, 10).map(scalar).join(', ')})`
             : ''
-        }.`
+        }.${record.toleranceRejected === 'unparseable-output' ? testOutputAdvice(record.toleranceSuggestion, 'tolerance') : ''}`
       : '';
   return `applyThenVerify ${outcome}${exit || seconds ? ` (${[exit, seconds, ran].filter(Boolean).join(', ')})` : ''}: ${command} — the diff was REVERTED; the primary's job-owned paths are verified identical to before${record.primaryRestoredExactly === false ? ' (other primary files changed during verification and were left alone)' : ''}. Fix the cause and call offload_apply again${tolerance}${gitFixtureHint}${scratchHint}${tail(lean ? 20 : 40)}`;
 }

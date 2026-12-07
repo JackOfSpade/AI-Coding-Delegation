@@ -48,9 +48,9 @@ import {
 } from './failure.mjs';
 import { isolatedDependencyReadPaths, sameWorktreePath } from './worktree.mjs';
 import { classifyVerifierEnvironment, isVerifierEnvironmentKind } from './verify-env.mjs';
-import { continuationBlocker, promptCacheSummary } from './continuation.mjs';
+import { continuationBlocker, promptCacheSummary, queuedRecoveryResumable } from './continuation.mjs';
 import { budgetWarning, safeBudgetOutlook } from './budget-outlook.mjs';
-import { repairOutsideScope, safeRepairSkipped } from './repair-scope.mjs';
+import { impliedPluginManifests, PLUGIN_MANIFESTS, PLUGIN_VERSION_SCRIPT, repairOutsideScope, safeRepairSkipped } from './repair-scope.mjs';
 import { LARGE_REPORT_READ_CHARS, briefBoundsReportSize, outputCapView, reportOutputWarning, safeOutputCap } from './output-cap.mjs';
 import { MAX_PATH_LENGTH, revertPathsProblem, safeRevertPath, safeRevertPaths } from './revert-paths.mjs';
 import { scratchFiles } from './scratch-audit.mjs';
@@ -78,7 +78,11 @@ import {
   normalizeApplyVerify,
   publicApplyVerify,
   tolerateFailures,
+  customParsedRun,
+  suggestTestOutput,
+  cleanTestOutputSuggestion,
 } from './apply-verify.mjs';
+import { loadConfig } from './config.mjs';
 import { PathPolicy } from './policy.mjs';
 import {
   buildBudgetSizing,
@@ -831,6 +835,7 @@ const DEPENDENCY_STATES = new Set([
   'not-linked',
 ]);
 const MAX_NARROWED_COMMAND = 2000;
+const PLUGIN_VERSION_TIMEOUT_SEC = 60;
 const MAX_LITERAL_SCAN_BYTES = 512 * 1024;
 const TEST_CODE_FILE = /\.(?:test|spec)\.[cm]?[jt]sx?$|(?:^|\/)test_[^/]*\.py$|_test\.py$/;
 // The suites a preexisting-unchanged failure sits in: files named by the
@@ -878,8 +883,26 @@ const safeVerifyEnvironment = (value) =>
   isVerifierEnvironmentKind(value?.kind)
     ? {
         kind: value.kind,
-        detail: String(value.detail ?? '').slice(0, 240),
-        ...(value.cause === 'interpreter-startup' || value.cause === 'random-device-denied' ? { cause: value.cause } : {}),
+        detail: String(value.detail ?? '').slice(
+          0,
+          value.kind === 'preexisting-unchanged' && value.cause === 'temp-dir-denied' ? 480 : 240,
+        ),
+        ...(value.cause === 'interpreter-startup' ||
+        value.cause === 'random-device-denied' ||
+        (value.kind === 'preexisting-unchanged' && value.cause === 'temp-dir-denied')
+          ? { cause: value.cause }
+          : {}),
+        ...(value.kind === 'preexisting-unchanged' && Array.isArray(value.tolerate) && value.tolerate.length
+          ? {
+              tolerate: value.tolerate
+                .filter((name) => typeof name === 'string' && name)
+                .slice(0, 20)
+                .map((name) => name.slice(0, 200)),
+            }
+          : {}),
+        ...(cleanTestOutputSuggestion(value.testOutputSuggestion)
+          ? { testOutputSuggestion: cleanTestOutputSuggestion(value.testOutputSuggestion) }
+          : {}),
         ...(verifierFiles(value.files).length ? { files: verifierFiles(value.files) } : {}),
         ...(value.specifier ? { specifier: String(value.specifier).slice(0, 214) } : {}),
         ...(typeof value.applyThenVerify === 'string' && value.applyThenVerify.trim()
@@ -1994,6 +2017,11 @@ export class JobManager {
       if (!this.isolated) throw new Error('baseline-diff verification requires an isolated private worktree');
     }
     if (input.profile && this.config.profiles && !this.config.profiles[input.profile]) throw new Error(`unknown profile: ${input.profile}`);
+    // A job that edits a plugin artifact changes the content hash the plugin
+    // manifests must carry: own them too, so the server can refresh them
+    // before verifying (see #refreshPluginVersion) and the lease covers them.
+    const impliedOwnedPaths = input.mode !== 'report' ? impliedPluginManifests(repoPath, input.ownedPaths) : [];
+    if (impliedOwnedPaths.length) input = { ...input, ownedPaths: canonicalPaths([...input.ownedPaths, ...impliedOwnedPaths]) };
     let verifierPreflight = preflightVerifier({
       repoPath,
       testCommand: input.testCommand,
@@ -2127,6 +2155,7 @@ export class JobManager {
       job = await this.store.create({
         ...persistedInput,
         ...(verifierPreflight ? { verifierPreflight } : {}),
+        ...(impliedOwnedPaths.length ? { impliedOwnedPaths } : {}),
         ...(sizing?.budgetSizing ? { budgetSizing: sizing.budgetSizing } : {}),
         ...(runtimePreflight ? { runtimePreflight: structuredClone(runtimePreflight) } : {}),
         ...(cooldown
@@ -2178,8 +2207,11 @@ export class JobManager {
       signal?.throwIfAborted();
       if (launch) this._launch(job.id, 'start', undefined, job);
       const published = this.public(job);
-      if (!published.briefRedaction) return published;
-      return { ...published, warnings: [briefRedactionWarning(published.briefRedaction)] };
+      const startWarnings = [
+        ...(published.briefRedaction ? [briefRedactionWarning(published.briefRedaction)] : []),
+        ...(impliedOwnedPaths.length ? [impliedOwnershipWarning(impliedOwnedPaths)] : []),
+      ];
+      return startWarnings.length ? { ...published, warnings: startWarnings } : published;
     } catch (error) {
       if (job) await this.#finishOwnedTerminal(job, signal?.aborted ? 'CANCELLED' : 'FAILED', { error: String(error?.message ?? error) });
       let cleanupFailure;
@@ -2910,6 +2942,7 @@ export class JobManager {
             // before invoking a command that may have write access for normal
             // build/test scratch activity.
             if (workspace && job.mode !== 'report') {
+              job = await this.#refreshPluginVersion(job, workspace.path);
               const workerAfter = workspace.snapshot({ pin: false });
               job = await this.store.update(id, { workerAfter });
               await this.#pinTrees(job, { before: job.before, workerAfter });
@@ -2980,6 +3013,9 @@ export class JobManager {
                 // at all) stopped on protocol, not on a judgement of its work:
                 // a passing server verifier finishes it like a finish would.
                 // Anything else keeps the diagnostic-only FAILED outcome.
+                job = await this.#refreshPluginVersion(job, workspace.path);
+                workspaceAfter = await workspace.snapshot({ pin: false });
+                audited = await this.#classifyIsolatedWorkspace(job, workspace, workspaceAfter);
                 const promoteOnPass = recoverRetained
                   ? false
                   : isMalformedToolJsonFailure(safeProviderFailure(job.providerFailure))
@@ -3027,6 +3063,9 @@ export class JobManager {
                 !audited.violations.length &&
                 audited.revertPaths.length
               ) {
+                job = await this.#refreshPluginVersion(job, workspace.path);
+                workspaceAfter = await workspace.snapshot({ pin: false });
+                audited = await this.#classifyIsolatedWorkspace(job, workspace, workspaceAfter);
                 job = await this.store.update(id, { workerAfter: workspaceAfter });
                 await this.#pinTrees(job, { before: job.before, workerAfter: workspaceAfter });
                 await this.store.update(id, stamp('verify'));
@@ -3489,6 +3528,46 @@ export class JobManager {
     return task;
   }
   /** The sandbox every verifier run of a job receives; the baseline-diff run of the untouched snapshot reuses it with its own worktree. */
+  /**
+   * Rewrite the plugin content-version manifests in the job's worktree, before
+   * the pre-verifier snapshot, when the job owns them implicitly (see
+   * impliedPluginManifests) or explicitly alongside a plugin artifact. The
+   * repository's own script runs through the verifier Runner, under the same
+   * sandbox and write scope as the testCommand, so it can touch nothing the
+   * job could not. Advisory: any failure leaves the worktree to the verifier,
+   * which then reports the stale version exactly as before.
+   */
+  async #refreshPluginVersion(job, workspacePath) {
+    const implied = Array.isArray(job.impliedOwnedPaths) ? job.impliedOwnedPaths : [];
+    if (
+      !implied.length ||
+      job.mode === 'report' ||
+      !workspacePath ||
+      !job.testCommand ||
+      job.sandboxMode === 'policy-only' ||
+      typeof this.runner?.verify !== 'function' ||
+      !PLUGIN_MANIFESTS.every((path) => matchesAny(path, job.ownedPaths || [])) ||
+      !existsSync(join(workspacePath, PLUGIN_VERSION_SCRIPT))
+    )
+      return job;
+    let refresh;
+    try {
+      const run = await this.runner.verify(`node ${PLUGIN_VERSION_SCRIPT}`, {
+        ...(await this.#verifierOptions(job, workspacePath)),
+        timeoutSec: PLUGIN_VERSION_TIMEOUT_SEC,
+        requireSandbox: true,
+      });
+      const stdout = String(run?.result?.stdout ?? '');
+      const passed = run?.verdict === 'PASS' && verifierUsedMacosSandbox(run);
+      refresh = passed
+        ? { status: /^updated /m.test(stdout) ? 'updated' : 'current' }
+        : { status: 'failed', ...(Number.isInteger(run?.result?.code) ? { exitCode: run.result.code } : {}) };
+    } catch {
+      refresh = { status: 'failed' };
+    }
+    await this.store.event(job.id, { type: 'plugin-version-refresh', ...refresh }).catch(() => {});
+    return this.store.update(job.id, { pluginVersionRefresh: { ...refresh, round: job.rounds || 0 } });
+  }
   async #verifierOptions(job, executionPath) {
     return {
       cwd: executionPath,
@@ -3528,7 +3607,7 @@ export class JobManager {
     return roots;
   }
   /** Reduce one verifier run (and what its streaming collector saw) to the comparison's input. */
-  #parsedRun(verify, collector) {
+  #parsedRun(verify, collector, { testOutput } = {}) {
     const result = verify?.result || {};
     let truncated = false;
     // An injected runner never streams; fall back to its retained text. That
@@ -3538,15 +3617,32 @@ export class JobManager {
       collector.push(String(result.stderr ?? ''), 'stderr');
       truncated = outputWasTruncated(result.stdout) || outputWasTruncated(result.stderr);
     }
+    const builtin = collector.finish();
+    // A runner the builtin parsers do not know is read with the repository's
+    // literal testOutput templates, when it defines them.
+    const custom =
+      testOutput && builtin.format === 'none'
+        ? customParsedRun([result.stdout, result.stderr].filter((part) => typeof part === 'string' && part).join('\n'), testOutput)
+        : undefined;
     return {
       code: result.code,
       signal: result.signal || undefined,
       timedOut: result.timedOut === true,
       cancelled: result.cancelled === true,
       sandboxed: verifierUsedMacosSandbox(verify),
-      truncated,
-      parsed: collector.finish(),
+      truncated: custom ? truncated || outputWasTruncated(result.stdout) || outputWasTruncated(result.stderr) : truncated,
+      parsed: custom ?? builtin,
     };
+  }
+  /** The repository's `.offload.json` testOutput templates, read like Core's applyThenVerify does; undefined when none or unreadable. */
+  #repoTestOutput(job) {
+    try {
+      const loaded = this.config.loaded || loadConfig({ configPath: this.config.configPath, repoPath: job.repoPath });
+      const testOutput = loaded.repoConfig?.testOutput;
+      return testOutput && typeof testOutput === 'object' ? testOutput : undefined;
+    } catch {
+      return undefined;
+    }
   }
   /**
    * Run the testCommand once on a pristine copy of the snapshot this job began
@@ -3587,7 +3683,7 @@ export class JobManager {
         timeoutSec,
         onOutput: collector.push,
       });
-      const run = this.#parsedRun(verify, collector);
+      const run = this.#parsedRun(verify, collector, { testOutput: this.#repoTestOutput(job) });
       const environment =
         verify.verdict !== 'PASS' && run.sandboxed
           ? classifyVerifierEnvironment(verify, { workspacePath: workspace.path, writeScope: writeScope(job) })
@@ -3745,7 +3841,7 @@ export class JobManager {
                 : undefined;
       if (reason) verify = { ...verify, baseline: skipped(reason) };
       else {
-        const resultRun = this.#parsedRun(verify, resultCollector);
+        const resultRun = this.#parsedRun(verify, resultCollector, { testOutput: this.#repoTestOutput(job) });
         baselineRun = await this.#baselineRun(job, { timeoutSec });
         let decision = compareFailureRuns({ baseline: baselineRun.run, result: resultRun });
         // Identical sandbox denials in two implausibly fast runs are not
@@ -3850,8 +3946,11 @@ export class JobManager {
     // made only when a repair would otherwise be queued and every failing test
     // is provably unchanged by the job; any doubt leaves the ordinary path.
     // The verdict stays FAIL: this is an environment verdict, never a pass.
+    // A temp-dir-denied classification does not stop this check: when every
+    // failure is unchanged and identical on the snapshot, that is the better answer.
+    const tempDenied = environment?.kind === 'temp-dir-denied';
     if (
-      !environment &&
+      (!environment || tempDenied) &&
       !baselineMode &&
       verify.verdict !== 'PASS' &&
       sandboxed &&
@@ -3871,7 +3970,8 @@ export class JobManager {
           roots: this.#collectorRoots(executionPath),
           stopsEarly: commandStopsEarly(job.testCommand),
         });
-        const resultRun = this.#parsedRun(verify, collector);
+        const repoTestOutput = this.#repoTestOutput(job);
+        const resultRun = this.#parsedRun(verify, collector, { testOutput: repoTestOutput });
         const parsed = resultRun.parsed;
         const usable =
           resultRun.sandboxed &&
@@ -3907,11 +4007,18 @@ export class JobManager {
               fixed > 0 && snapshotFailures !== undefined
                 ? `; this job fixed ${fixed} of the ${snapshotFailures} failure(s) the untouched start snapshot had and added none`
                 : '';
+            // Names applyThenVerifyTolerate can read back, only from a run it can parse.
+            const tolerate =
+              parsed.format && parsed.format !== 'none'
+                ? failing.slice(0, 20).map((name) => (name.length > 200 ? name.slice(0, 200) : name))
+                : [];
             environment = {
               kind: 'preexisting-unchanged',
+              ...(tempDenied ? { cause: 'temp-dir-denied' } : {}),
               failingTests: failing.slice(0, 64),
-              detail: `${failing.length} failing test(s), none changed by this job, fail identically on the untouched start snapshot (${shown.join('; ')}${failing.length > shown.length ? '; …' : ''}); a repair round cannot fix them: check them in the primary checkout${fixedNote}`,
+              detail: `${failing.length} failing test(s), none changed by this job, fail identically on the untouched start snapshot (${shown.join('; ')}${failing.length > shown.length ? '; …' : ''}); a repair round cannot fix them: check them in the primary checkout${fixedNote}${tempDenied ? '; their failures are temp-dir-denied (hard-coded system temp path)' : ''}`,
               ...(fixedNote ? { fixed, snapshotFailures } : {}),
+              ...(tolerate.length ? { tolerate } : {}),
             };
           }
         }
@@ -3942,6 +4049,27 @@ export class JobManager {
         denyRead: job.denyRead,
         resolvedFiles: scan?.resolvedFiles,
       });
+      // A custom runner with no repository testOutput cannot be named by
+      // applyThenVerifyTolerate or the pre-existing comparison: suggest templates.
+      if (!this.#repoTestOutput(job)) {
+        try {
+          const suggestCollector = createFailureCollector({
+            roots: this.#collectorRoots(executionPath),
+            stopsEarly: commandStopsEarly(job.testCommand),
+          });
+          const unparsed = this.#parsedRun(verify, suggestCollector);
+          const suggested =
+            unparsed.parsed.format === 'none'
+              ? suggestTestOutput(
+                  [verify.result?.stdout, verify.result?.stderr].filter((part) => typeof part === 'string' && part).join('\n'),
+                )
+              : undefined;
+          const cleaned = cleanTestOutputSuggestion(suggested);
+          if (cleaned) environment = { ...environment, testOutputSuggestion: cleaned };
+        } catch {
+          // A suggestion is advisory: any doubt leaves the environment as classified.
+        }
+      }
       environmentObservation = { ...safeVerifyEnvironment(environment), observedAt: this.now().toISOString() };
     }
     // A baseline that could not prove "no new failures" is a failure that no
@@ -4066,9 +4194,11 @@ export class JobManager {
       ...(outputCapView(job) ? { outputCap: outputCapView(job) } : {}),
       ...(applyBlocker(job) ? { applyBlocker: applyBlocker(job) } : {}),
       ...(job.mode !== 'report' && scratchFiles(job) ? { scratchFiles: scratchFiles(job) } : {}),
-      ...(['BUDGET', 'TIMEOUT', 'FAILED'].includes(job.status) && continuationBlocker(job)
-        ? { continuation: { resumable: false, reason: continuationBlocker(job) } }
-        : {}),
+      ...(['BUDGET', 'TIMEOUT', 'FAILED'].includes(job.status) && continuationBlocker(job, { forContinuation: true })
+        ? { continuation: { resumable: false, reason: continuationBlocker(job, { forContinuation: true }) } }
+        : queuedRecoveryResumable(job)
+          ? { continuation: { resumable: true, queuedRecovery: true } }
+          : {}),
       ...(job.mode !== 'report' ? publicVerifierInterpreter(job) : {}),
       ...(job.mode !== 'report' ? publicVerifierDeveloperDir(job) : {}),
       ...(safeVerifyEnvironment(job.verifyEnvironment) ? { verifyEnvironment: safeVerifyEnvironment(job.verifyEnvironment) } : {}),
@@ -4097,6 +4227,10 @@ export class JobManager {
       ...(safeBudgetReservation(job.budgetReservation) ? { budgetReservation: safeBudgetReservation(job.budgetReservation) } : {}),
       ...(safeBudgetSizing(job.budgetSizing) ? { budgetSizing: safeBudgetSizing(job.budgetSizing) } : {}),
       ...(safeBriefRedaction(job.briefRedaction) ? { briefRedaction: safeBriefRedaction(job.briefRedaction) } : {}),
+      ...(safeImpliedOwnedPaths(job.impliedOwnedPaths).length ? { impliedOwnedPaths: safeImpliedOwnedPaths(job.impliedOwnedPaths) } : {}),
+      ...(safePluginVersionRefresh(job.pluginVersionRefresh)
+        ? { pluginVersionRefresh: safePluginVersionRefresh(job.pluginVersionRefresh) }
+        : {}),
       ...(job.status === 'BUDGET' && safeBudgetStop(job.budgetStop) ? { budgetStop: safeBudgetStop(job.budgetStop) } : {}),
       ...(job.status === 'FAILED' ? failureView(job) : {}),
     };
@@ -4552,10 +4686,26 @@ export class JobManager {
       throw new Error(`extraUsd must be a number from 0.01 to ${MAX_CONTINUE_USD}`);
     if (note !== undefined && !cleanText(note, MAX_REPAIR_ITEM - 400))
       throw new Error('note must be a non-empty string up to 3600 characters');
-    return this.repair(id, [CONTINUE_DEFECT, ...(note ? [`Primary's note: ${note}`] : [])], {
+    // A queued, never-sent capped recovery resumes with its exact request
+    // (Core appends no task to it), so the note cannot reach the worker.
+    let queuedRecovery = false;
+    try {
+      queuedRecovery = queuedRecoveryResumable(this.validatePersisted(await this.store.get(id)));
+    } catch {
+      // repair() below reports the real problem with the record.
+    }
+    const result = await this.repair(id, [CONTINUE_DEFECT, ...(note ? [`Primary's note: ${note}`] : [])], {
       launch,
       continuation: { extraTurns, extraUsd },
     });
+    return queuedRecovery
+      ? {
+          ...result,
+          warnings: [
+            `queued capped-output recovery: the continuation sends the recovery request the round had queued before its cap stopped it (never sent, so never billed)${note ? '; your note was not sent, because that request cannot carry new instructions' : ''}.`,
+          ],
+        }
+      : result;
   }
   async repair(id, defects, { launch = true, continuation, assertionPaths } = {}) {
     if (
@@ -4643,7 +4793,11 @@ export class JobManager {
               ...effective,
             ]
           : effective,
-        ...(assertionRepair ? { assertionRepair, budget, transcriptReplayable: true } : {}),
+        // The fresh assertion conversation abandons any unresolved finish
+        // recovery of the old transcript: it is never sent or replayed.
+        ...(assertionRepair
+          ? { assertionRepair, budget, transcriptReplayable: true, cappedFinishRecovery: undefined, budgetFinishRecovery: undefined }
+          : {}),
         ...ROUND_SCOPED_VERIFIER_STATE,
         ...ROUND_SCOPED_ERROR_STATE,
         // Remembered across the reset above: if the next round loops on this
@@ -5196,6 +5350,17 @@ export class JobManager {
           ? tolerateFailures(run?.result, plan.tolerate, { roots: [job.repoPath], testOutput: plan.testOutput })
           : undefined;
       const toleratedPass = tolerance?.pass === true;
+      // Unparseable output with no repository testOutput: derive templates that would make it parseable.
+      let toleranceSuggestion;
+      if (tolerance && !toleratedPass && tolerance.reason === 'unparseable-output' && !plan.testOutput) {
+        try {
+          toleranceSuggestion = cleanTestOutputSuggestion(
+            suggestTestOutput([run?.result?.stdout, run?.result?.stderr].filter((part) => typeof part === 'string' && part).join('\n')),
+          );
+        } catch {
+          toleranceSuggestion = undefined;
+        }
+      }
       const finishedAt = this.now().toISOString();
       const { phase: _phase, ...base } = record;
       const result = {
@@ -5215,6 +5380,7 @@ export class JobManager {
             ? {
                 toleranceRejected: tolerance.reason,
                 ...(tolerance.untolerated?.length ? { toleranceUntolerated: tolerance.untolerated } : {}),
+                ...(toleranceSuggestion ? { toleranceSuggestion } : {}),
               }
             : {}),
         outputTail: this.#storedText(applyVerifyTail(run?.result)),
@@ -5571,11 +5737,16 @@ export class JobManager {
     }
     // A queued recovery has an intentionally constrained transcript and a
     // consumed recovery may already have issued a billable provider POST.
-    // Never append a repair task to either ambiguity boundary.
-    if (continuationBlocker(job)) throw new Error(continuationBlocker(job));
+    // Never append a repair task to either ambiguity boundary. A continuation
+    // may resume a queued, never-sent recovery as-is (queuedRecoveryResumable).
+    // A named assertion pass replays nothing: it starts a fresh conversation
+    // (the old transcript stays for audit), so neither boundary applies to it.
+    const freshAssertionPass = assertionPaths !== undefined && !continuation;
+    const blocker = freshAssertionPass ? undefined : continuationBlocker(job, { forContinuation: !!continuation });
+    if (blocker) throw new Error(blocker);
     // Legacy records without a replayability marker need inspection before
     // accepting raised caps, consuming a repair round or recreating a workspace.
-    if (job.transcriptReplayable !== true) {
+    if (job.transcriptReplayable !== true && !freshAssertionPass) {
       const messages = await this.store.readMessages?.(id);
       if (hasProviderProtocolState(messages))
         throw new Error('durable transcript reasoning is unavailable for safe provider replay; start a fresh job');
@@ -5596,8 +5767,14 @@ export class JobManager {
     // the job's rounds, and turns/cost stay cumulative across the whole job.
     let assertionRepair;
     if (assertionPaths !== undefined) {
-      if (continuation || !this.isolated || job.applyVerify?.outcome !== 'FAILED' || job.applyVerify?.reverted !== true)
-        throw new Error('assertionPaths requires a failed, automatically reverted applyThenVerify check');
+      // The failing assertion is named from a check the server ran: a failed,
+      // reverted applyThenVerify in the primary, or the job's own sandboxed verifier.
+      const applyCheckFailed = job.applyVerify?.outcome === 'FAILED' && job.applyVerify?.reverted === true;
+      const serverVerifyFailed = job.verify?.verdict === 'FAIL' && verifierUsedMacosSandbox(job.verify);
+      if (continuation || !this.isolated || !(applyCheckFailed || serverVerifyFailed))
+        throw new Error(
+          "assertionPaths requires a failed check the server ran: an automatically reverted applyThenVerify, or the job's own sandboxed verifier",
+        );
       if (
         !Array.isArray(assertionPaths) ||
         !assertionPaths.length ||
@@ -6254,6 +6431,21 @@ function safeBriefRedaction(value) {
 }
 
 /** Tell the caller that redaction changed the brief before the worker saw it. */
+function impliedOwnershipWarning(paths) {
+  return `implied ownership: ${paths.join(', ')} added to ownedPaths, because this job owns a plugin artifact and every such edit changes the content version those manifests carry; the server rewrites them with \`node ${PLUGIN_VERSION_SCRIPT}\` (sandboxed) before verifying.`;
+}
+const PLUGIN_REFRESH_STATES = new Set(['updated', 'current', 'failed']);
+/** The bounded public view of a plugin content-version refresh. */
+export const safePluginVersionRefresh = (value) =>
+  value && typeof value === 'object' && PLUGIN_REFRESH_STATES.has(value.status)
+    ? {
+        status: value.status,
+        ...(Number.isSafeInteger(value.round) && value.round >= 0 ? { round: value.round } : {}),
+        ...(value.status === 'failed' && Number.isInteger(value.exitCode) ? { exitCode: value.exitCode } : {}),
+      }
+    : undefined;
+const safeImpliedOwnedPaths = (value) =>
+  Array.isArray(value) ? value.filter((path) => PLUGIN_MANIFESTS.includes(path)).slice(0, PLUGIN_MANIFESTS.length) : [];
 function briefRedactionWarning({ spans, task, acceptanceCriteria }) {
   return (
     `brief redaction: ${spans} span(s) of the task brief were replaced with [REDACTED] before the worker saw them ` +

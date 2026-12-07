@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { repairOutsideScope, repairSkippedLine, safeRepairSkipped } from '../../src/repair-scope.mjs';
+import { impliedPluginManifests, repairOutsideScope, repairSkippedLine, safeRepairSkipped } from '../../src/repair-scope.mjs';
 import { compactReport } from '../../src/report.mjs';
 import { cleanup, makeRepo, write } from './helpers.mjs';
 
@@ -195,4 +195,30 @@ test('the skill-text line names both skill files and the missing capability; the
     missing: ['ok_name'],
     command: 'npm run plugin:version',
   });
+});
+
+test('impliedPluginManifests: a plugin artifact owner gets the manifests it lacks, only in a repo with the version script', () => {
+  const MANIFESTS = ['plugins/offload/plugin.json', 'plugins/offload/.codex-plugin/plugin.json'];
+  const repo = makeRepo();
+  try {
+    for (const manifest of MANIFESTS) write(join(repo, manifest), '{}\n');
+    // No script yet: nothing is implied, whatever is owned.
+    assert.deepEqual(impliedPluginManifests(repo, ['plugins/offload/skills/**']), []);
+    write(join(repo, 'scripts/plugin-version.mjs'), '// x\n');
+    assert.deepEqual(impliedPluginManifests(repo, ['plugins/offload/skills/**']), MANIFESTS);
+    // A glob that reaches a SKILL.md from outside plugins/offload/ also counts.
+    assert.deepEqual(impliedPluginManifests(repo, ['**/SKILL.md']), MANIFESTS);
+    // Only the missing manifest is added.
+    assert.deepEqual(impliedPluginManifests(repo, ['plugins/offload/skills/**', 'plugins/offload/plugin.json']), [MANIFESTS[1]]);
+    // Already covered, or no plugin artifact owned: nothing.
+    assert.deepEqual(impliedPluginManifests(repo, ['plugins/offload/**']), []);
+    assert.deepEqual(impliedPluginManifests(repo, ['src/**', 'test/unit/skill-sync.test.mjs']), []);
+    assert.deepEqual(impliedPluginManifests(repo, []), []);
+    // A repo missing either manifest implies nothing.
+    write(join(repo, 'plugins/offload/.codex-plugin/plugin.json'), '');
+    cleanup(join(repo, 'plugins/offload/.codex-plugin'));
+    assert.deepEqual(impliedPluginManifests(repo, ['plugins/offload/skills/**']), []);
+  } finally {
+    cleanup(repo);
+  }
 });

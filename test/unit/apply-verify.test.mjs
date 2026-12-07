@@ -3,11 +3,14 @@ import assert from 'node:assert/strict';
 import {
   applyVerifyTail,
   classifyApplyVerifyRun,
+  customParsedRun,
   normalizeApplyVerify,
+  suggestTestOutput,
   parseCustomTestOutput,
   publicApplyVerify,
   tolerateFailures,
 } from '../../src/apply-verify.mjs';
+import { createFailureCollector } from '../../src/verify-baseline.mjs';
 
 const ok = (extra = {}) => ({ verdict: 'PASS', result: { code: 0, sandbox: 'macos', durationMs: 1234.4, ...extra } });
 
@@ -408,6 +411,107 @@ test('without testOutput the same sample is still not tolerated by the builtin p
   const result = tolerateFailures(failingStdout(customSample()), [customName]);
   assert.equal(result.pass, false);
   assert.equal(Object.hasOwn(result, 'format'), false);
-  // The builtin parser reads only the group line, so the custom name is never matched.
-  assert.deepEqual(result, { pass: false, reason: 'untolerated-failures', untolerated: ['package scripts/tests/research-gate.js'] });
+  // No builtin format claims a custom `FAIL <file> :: <name>:` line (it is not a go package line).
+  assert.deepEqual(result, { pass: false, reason: 'unparseable-output' });
+});
+
+const INCIDENT_OUTPUT = [
+  'PASS scripts/tests/other.js :: keeps going',
+  'FAIL scripts/tests/job-run-staging.js :: stages a run in a temp dir:',
+  '  Error: EPERM: operation not permitted, mkdtemp /tmp/job-run-abc',
+  'FAIL scripts/tests/job-run-staging.js :: cleans up the staging dir:',
+  '[TEST RUNNER] 114 passed, 2 failed',
+  '',
+].join('\n');
+
+test('suggestTestOutput derives the exact templates for the incident runner output', () => {
+  assert.deepEqual(suggestTestOutput(INCIDENT_OUTPUT), {
+    failureLine: 'FAIL {file} :: {name}:',
+    summaryLine: '[TEST RUNNER] {passed} passed, {failed} failed',
+  });
+});
+
+test('suggestTestOutput strips terminal controls, accepts other markers and separators, and handles either summary order', () => {
+  const colored = [
+    '\u001b[31m✗ src/a.test.js › does a thing\u001b[0m',
+    '✗ src/b.test.js › does another thing',
+    'Summary: 2 failed, 10 passed in 2s',
+    '',
+  ].join('\n');
+  assert.deepEqual(suggestTestOutput(colored), {
+    failureLine: '✗ {file} › {name}',
+    summaryLine: 'Summary: {failed} failed, {passed} passed in 2s',
+  });
+});
+
+test('suggestTestOutput returns undefined for unrelated, summary-less or unaccounted output', () => {
+  assert.equal(suggestTestOutput('all good\n5 passed, 0 failed\n'), undefined);
+  assert.equal(suggestTestOutput('FAIL a.js :: one\nFAIL a.js :: two\n'), undefined);
+  assert.equal(suggestTestOutput('[TEST RUNNER] 1 passed, 2 failed\n'), undefined);
+  // The summary claims three failures but only two were named: the pair does not self-validate.
+  assert.equal(suggestTestOutput(INCIDENT_OUTPUT.replace('2 failed', '3 failed')), undefined);
+  assert.equal(suggestTestOutput(undefined), undefined);
+  assert.equal(suggestTestOutput(''), undefined);
+});
+
+test('suggestTestOutput returns undefined when failure lines have inconsistent shapes', () => {
+  const mixed = ['FAIL a.js :: one:', '✗ b.js › two', '[TEST RUNNER] 5 passed, 2 failed', ''].join('\n');
+  assert.equal(suggestTestOutput(mixed), undefined);
+  const colonMismatch = ['FAIL a.js :: one:', 'FAIL b.js :: two', '[TEST RUNNER] 5 passed, 2 failed', ''].join('\n');
+  assert.equal(suggestTestOutput(colonMismatch), undefined);
+});
+
+test('customParsedRun builds a failure-run comparison object from the repository testOutput templates', () => {
+  const templates = { failureLine: 'FAIL {file} :: {name}:', summaryLine: '[TEST RUNNER] {passed} passed, {failed} failed' };
+  const run = customParsedRun(
+    `${INCIDENT_OUTPUT}FAIL scripts/tests/other.js :: keeps going:\n[TEST RUNNER] 0 passed, 1 failed\n`,
+    templates,
+  );
+  assert.deepEqual(run, {
+    failures: new Map([
+      ['scripts/tests/job-run-staging.js :: stages a run in a temp dir', 1],
+      ['scripts/tests/job-run-staging.js :: cleans up the staging dir', 1],
+      ['scripts/tests/other.js :: keeps going', 1],
+    ]),
+    total: 3,
+    distinct: 3,
+    truncated: false,
+    stoppedEarly: false,
+    format: 'repo-testOutput',
+    complete: true,
+    summaryFailed: 3,
+    summaryPassed: 114,
+    detailedFailures: 0,
+    deniedFailures: 0,
+  });
+  const unsummarized = customParsedRun('FAIL a.js :: one:\n', templates);
+  assert.equal(unsummarized.complete, false);
+  assert.equal(unsummarized.total, 1);
+  const mismatched = customParsedRun(INCIDENT_OUTPUT.replace('2 failed', '5 failed'), templates);
+  assert.equal(mismatched.complete, false);
+  assert.equal(mismatched.summaryFailed, 5);
+});
+
+test('the builtin collector reads the incident runner output as format none, but a real go package line as go', () => {
+  const collect = (text) => {
+    const collector = createFailureCollector();
+    collector.push(Buffer.from(text));
+    return collector.finish();
+  };
+  const incident = collect(
+    [
+      "FAIL scripts/tests/job-run-staging.js :: stages a run in a temp dir: EPERM: operation not permitted, mkdtemp '/tmp/x-'",
+      'FAIL scripts/tests/job-run-staging.js :: cleans up the staging dir:',
+      '[TEST RUNNER] 114 passed, 2 failed',
+      '',
+    ].join('\n'),
+  );
+  assert.equal(incident.format, 'none');
+  assert.equal(incident.total, 0);
+  const go = collect('FAIL example.com/pkg 0.012s\n');
+  assert.equal(go.format, 'go');
+  assert.deepEqual([...go.failures.keys()], ['package example.com/pkg']);
+  const tabbed = collect('FAIL\texample.com/pkg\t0.012s\n');
+  assert.equal(tabbed.format, 'go');
+  assert.deepEqual([...tabbed.failures.keys()], ['package example.com/pkg']);
 });

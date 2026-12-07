@@ -200,6 +200,120 @@ export function parseCustomTestOutput(text, testOutput) {
   return out;
 }
 
+/**
+ * The comparison input (the shape the builtin failure collector's finish()
+ * returns) for a run read with the repository's literal testOutput templates.
+ */
+export function customParsedRun(text, testOutput) {
+  const parsed = parseCustomTestOutput(text, testOutput);
+  const failures = new Map();
+  for (const name of parsed.failures) failures.set(name, (failures.get(name) ?? 0) + 1);
+  return {
+    failures,
+    total: parsed.failures.length,
+    distinct: failures.size,
+    truncated: parsed.truncated,
+    stoppedEarly: false,
+    format: 'repo-testOutput',
+    complete: parsed.summaries > 0 && parsed.summaryFailed === parsed.failures.length,
+    summaryFailed: parsed.summaries > 0 ? parsed.summaryFailed : null,
+    summaryPassed: parsed.summaries > 0 ? parsed.summaryPassed : null,
+    detailedFailures: 0,
+    deniedFailures: 0,
+  };
+}
+
+const SUGGEST_MARKERS = ['not ok', 'FAILED', 'FAIL', '✗', '✖', '×'];
+const SUGGEST_SEPARATORS = [' :: ', ' › ', ' > '];
+const SUGGEST_MAX_SUMMARY_CANDIDATES = 5;
+
+// `<MARKER> <file> <SEP> <name>[:]` as a literal template, or undefined.
+function failureTemplateOf(line) {
+  for (const marker of SUGGEST_MARKERS) {
+    if (!line.startsWith(`${marker} `)) continue;
+    const rest = line.slice(marker.length + 1);
+    let best;
+    for (const sep of SUGGEST_SEPARATORS) {
+      const at = rest.indexOf(sep);
+      if (at > 0 && (!best || at < best.at)) best = { at, sep };
+    }
+    if (!best) return undefined;
+    const file = rest.slice(0, best.at).trim();
+    let name = rest.slice(best.at + best.sep.length).trim();
+    if (!file || /\s/.test(file)) return undefined;
+    const colon = name.endsWith(':') ? ':' : '';
+    if (colon) name = name.slice(0, -1).trim();
+    if (!name) return undefined;
+    return `${marker} {file}${best.sep}{name}${colon}`;
+  }
+  return undefined;
+}
+
+const isWordChar = (char) => char !== undefined && /[A-Za-z0-9_]/.test(char);
+
+// `... <N> passed ... <M> failed ...` with the numbers replaced, or undefined.
+function summaryTemplateOf(line) {
+  const found = [];
+  for (let i = 0; i < line.length;) {
+    if (!/[0-9]/.test(line[i])) {
+      i += 1;
+      continue;
+    }
+    let end = i;
+    while (end < line.length && /[0-9]/.test(line[end])) end += 1;
+    if (!isWordChar(line[i - 1])) {
+      for (const word of ['passed', 'failed']) {
+        const after = line.slice(end, end + word.length + 1);
+        if (after.startsWith(` ${word}`) && !isWordChar(line[end + word.length + 1])) found.push({ word, start: i, end });
+      }
+    }
+    i = end;
+  }
+  const passed = found.filter((item) => item.word === 'passed');
+  const failed = found.filter((item) => item.word === 'failed');
+  if (passed.length !== 1 || failed.length !== 1) return undefined;
+  const [first, second] = [passed[0], failed[0]].sort((a, b) => a.start - b.start);
+  const key = (item) => (item.word === 'passed' ? '{passed}' : '{failed}');
+  return `${line.slice(0, first.start)}${key(first)}${line.slice(first.end, second.start)}${key(second)}${line.slice(second.end)}`;
+}
+
+/**
+ * Derive .offload.json `testOutput` templates from a custom runner's output.
+ * Returns `{ failureLine, summaryLine }` only when every failure line shares
+ * one template, a summary line was found, and the pair parses the very same
+ * output into named failures that the summary accounts for; else undefined.
+ */
+export function suggestTestOutput(text) {
+  let input = typeof text === 'string' ? text : '';
+  if (input.length > CUSTOM_MAX_SCAN_CHARS) input = input.slice(0, CUSTOM_MAX_SCAN_CHARS);
+  const lines = input.split('\n').map((rawLine) => {
+    const line = rawLine.length > CUSTOM_MAX_LINE_CHARS ? rawLine.slice(0, CUSTOM_MAX_LINE_CHARS) : rawLine;
+    return stripTerminalControls(line.endsWith('\r') ? line.slice(0, -1) : line).trimEnd();
+  });
+  let failureLine;
+  const failureShaped = new Set();
+  lines.forEach((line, index) => {
+    const template = failureTemplateOf(line);
+    if (template === undefined) return;
+    failureShaped.add(index);
+    if (failureLine === undefined) failureLine = template;
+    else if (failureLine !== template) failureLine = null;
+  });
+  if (!failureLine) return undefined;
+  const candidates = [];
+  lines.forEach((line, index) => {
+    if (failureShaped.has(index) || candidates.length >= SUGGEST_MAX_SUMMARY_CANDIDATES) return;
+    const template = summaryTemplateOf(line);
+    if (template !== undefined && !candidates.includes(template)) candidates.push(template);
+  });
+  for (const summaryLine of candidates) {
+    const suggestion = { failureLine, summaryLine };
+    const parsed = parseCustomTestOutput(input, suggestion);
+    if (parsed.summaries > 0 && parsed.failures.length > 0 && parsed.summaryFailed === parsed.failures.length) return suggestion;
+  }
+  return undefined;
+}
+
 function tolerateCustomFailures(result, requested, testOutput) {
   const joined = [result?.stdout, result?.stderr].filter((part) => typeof part === 'string' && part).join('\n');
   const parsed = parseCustomTestOutput(joined, testOutput);
@@ -324,6 +438,15 @@ const names = (value) =>
         .map((name) => text(name, 200))
     : undefined;
 
+/** A bounded `{ failureLine, summaryLine }` testOutput suggestion, or undefined when malformed. */
+export function cleanTestOutputSuggestion(value) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined;
+  if (typeof value.failureLine !== 'string' || typeof value.summaryLine !== 'string') return undefined;
+  const failureLine = text(value.failureLine, 200);
+  const summaryLine = text(value.summaryLine, 200);
+  return failureLine && summaryLine ? { failureLine, summaryLine } : undefined;
+}
+
 /** The bounded, output-free projection placed on the public job view. */
 export function publicApplyVerify(record) {
   if (!record || typeof record !== 'object' || Array.isArray(record)) return undefined;
@@ -346,5 +469,7 @@ export function publicApplyVerify(record) {
   }
   if (record.toleranceFormat === 'repo-testOutput' || record.toleranceFormat === 'builtin') out.toleranceFormat = record.toleranceFormat;
   if (typeof record.toleranceRejected === 'string') out.toleranceRejected = text(record.toleranceRejected, MAX_TOLERANCE_REJECTED);
+  const suggestion = cleanTestOutputSuggestion(record.toleranceSuggestion);
+  if (suggestion) out.toleranceSuggestion = suggestion;
   return out;
 }

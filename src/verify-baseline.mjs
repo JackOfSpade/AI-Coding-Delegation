@@ -405,7 +405,9 @@ export function createFailureCollector({
     }
     if (/^(?:=== (?:RUN|PAUSE|CONT|NAME)|--- (?:PASS|SKIP):) /.test(body) || body === 'PASS' || body === 'FAIL')
       return (close(state), true);
-    if ((match = /^FAIL (\S+)(?: (\[(?:build|setup) failed\]))?/.exec(body))) {
+    // Only go's real package-line shapes (`FAIL pkg 0.012s`, `FAIL pkg [build
+    // failed]`): a custom runner's `FAIL file :: name:` is not a go package.
+    if ((match = /^FAIL (\S+)(?: (\[(?:build|setup) failed\])| \d+(?:\.\d+)?s)\s*$/.exec(body))) {
       close(state);
       // A package that stopped compiling keeps its suffix: it must not look
       // like the same package failing its ordinary tests.

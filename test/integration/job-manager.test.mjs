@@ -3373,7 +3373,6 @@ test('budget recovery and redacted turn-cap continuations reject before changing
   for (const state of [
     { budgetFinishRecovery: 'queued' },
     { budgetFinishRecovery: 'consumed' },
-    { cappedFinishRecovery: 'queued' },
     { cappedFinishRecovery: 'consumed' },
     { transcriptReplayable: false },
   ]) {
