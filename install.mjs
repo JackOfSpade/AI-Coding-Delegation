@@ -1200,8 +1200,19 @@ async function manageCodexPlugin({
 }) {
   const options = { env: pluginCommandEnv(env, home, platform), timeout: 10_000, maxBuffer: 1_000_000, windowsHide: true };
   const codex = (executable, args) => runClientCommand(runCommand, executable, args, options, env, platform);
-  const listPluginState = (executable, marketplaceName) =>
-    pluginListState(codex(executable, ['plugin', 'list', '--json']), marketplaceName);
+  // The unfiltered list also resolves every configured remote marketplace,
+  // which can outlast the command timeout on a cold cache and leave an owned
+  // plugin on its old version. Ask for our marketplace alone first; the full
+  // list stays the fallback for a client without the option, and for any
+  // scoped answer that does not settle the state. Scoping drops nothing the
+  // classification reads: an ambiguous identity is by definition an entry
+  // that names this marketplace.
+  const listPluginState = (executable, marketplaceName) => {
+    const full = () => pluginListState(codex(executable, ['plugin', 'list', '--json']), marketplaceName);
+    if (typeof marketplaceName !== 'string' || !/^[A-Za-z0-9_-]+$/.test(marketplaceName)) return full();
+    const scoped = pluginListState(codex(executable, ['plugin', 'list', '--json', `--marketplace=${marketplaceName}`]), marketplaceName);
+    return scoped === 'unknown' ? full() : scoped;
+  };
   const state = manifest.plugins.codex;
   // The manifest is evidence, never authority over paths. Derive the sole
   // plugin source we may inspect from the selected home before migrating an

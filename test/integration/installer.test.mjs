@@ -2016,7 +2016,8 @@ test('Codex plugin uses cmd.exe safely on Windows and Cursor never receives a gl
     runCommand,
   });
   assert.equal(calls[0].command, 'cmd.exe');
-  assert.deepEqual(calls[0].args, ['/d', '/s', '/c', `""${executable}" "plugin" "list" "--json""`]);
+  // The marketplace-scoped list is asked first, quoted as one cmd.exe argument.
+  assert.deepEqual(calls[0].args, ['/d', '/s', '/c', `""${executable}" "plugin" "list" "--json" "--marketplace=personal""`]);
   assert.equal(calls[0].options.windowsVerbatimArguments, true);
   assert.equal(calls[0].options.shell, false);
   assert.equal(calls[0].options.timeout, 10_000);
@@ -2251,6 +2252,106 @@ test('Codex falls back only when the installed CLI positively lacks plugin comma
     ambiguousCalls.some((call) => call.startsWith('plugin add ')),
     false,
   );
+});
+// Drives an install, then a second one against a recorded older plugin version,
+// with a Codex CLI whose two list forms are answered by `list(scoped)`.
+async function refreshWithPluginLists(list) {
+  const home = await mkdtemp(`${tmpdir()}/offload-plugin-`);
+  const executable = join(home, 'bin', 'codex');
+  const calls = [];
+  let installed = false;
+  const state = () => ({
+    status: 0,
+    stdout: JSON.stringify({
+      installed: installed ? [{ pluginId: 'offload@personal', name: 'offload', installed: true, enabled: true }] : [],
+    }),
+  });
+  const runner = (_command, args) => {
+    const call = args.join(' ');
+    calls.push(call);
+    if (call === 'plugin list --json --marketplace=personal') return list(true, state);
+    if (call === 'plugin list --json') return list(false, state);
+    if (call === 'plugin --help') return { status: 0, stdout: 'Manage Codex plugins\nCommands:\n  add\n  list\n  remove\n' };
+    if (call === 'plugin remove offload@personal --json') installed = false;
+    else if (call === 'plugin add offload@personal --json') installed = true;
+    else return { status: 1, stdout: '', stderr: `unexpected call ${call}` };
+    return { status: 0, stdout: '{}' };
+  };
+  const options = {
+    root: process.cwd(),
+    home,
+    configHome: join(home, 'config'),
+    clients: ['codex'],
+    env: { PATH: dirname(executable) },
+    commandExists: async (path) => path === executable,
+    runCommand: runner,
+  };
+  const first = await rawInstall(options);
+  const manifestPath = join(home, 'config', 'offload', 'installer-state.json');
+  const manifest = JSON.parse(await readFile(manifestPath, 'utf8'));
+  const current = manifest.plugins?.codex?.version;
+  if (manifest.plugins?.codex) {
+    manifest.plugins.codex.version = '0.1.0+codex.0000000000000000';
+    await writeFile(manifestPath, JSON.stringify(manifest, null, 2) + '\n');
+  }
+  calls.length = 0;
+  const second = await rawInstall(options);
+  const recorded = JSON.parse(await readFile(manifestPath, 'utf8')).plugins.codex?.version;
+  return { home, calls, first, second, current, recorded };
+}
+const timedOut = () => ({
+  status: null,
+  signal: 'SIGTERM',
+  error: Object.assign(new Error('spawnSync codex ETIMEDOUT'), { code: 'ETIMEDOUT' }),
+});
+test('an owned Codex plugin refreshes from the scoped list when the full list cannot answer in time', async () => {
+  const { home, calls, first, second, current, recorded } = await refreshWithPluginLists((scoped, state) =>
+    scoped ? state() : timedOut(),
+  );
+  assert.equal(first.plugin.active, true, JSON.stringify(first.plugin));
+  assert.deepEqual(second.plugin, { active: true, refreshed: true });
+  assert.deepEqual(
+    calls.filter((call) => /^plugin (remove|add) /.test(call)),
+    ['plugin remove offload@personal --json', 'plugin add offload@personal --json'],
+  );
+  assert.equal(calls.includes('plugin list --json'), false, 'a settled scoped answer needs no full list');
+  assert.equal(calls.filter((call) => call === 'plugin list --json --marketplace=personal').length, 3);
+  assert.match(current, /^0\.1\.0\+codex\.[0-9a-f]{16}$/);
+  assert.equal(recorded, current, 'the refreshed version is recorded');
+  await assert.rejects(access(join(home, '.codex', 'skills', 'offload_economy', 'SKILL.md')), /ENOENT/);
+});
+test('the Codex plugin list falls back to the full list when the client rejects the marketplace option', async () => {
+  const rejected = { status: 2, stdout: '', stderr: "error: unexpected argument '--marketplace' found" };
+  const { calls, first, second, recorded, current } = await refreshWithPluginLists((scoped, state) => (scoped ? rejected : state()));
+  assert.equal(first.plugin.active, true, JSON.stringify(first.plugin));
+  assert.deepEqual(second.plugin, { active: true, refreshed: true });
+  assert.equal(recorded, current);
+  const lists = calls.filter((call) => call.startsWith('plugin list '));
+  assert.deepEqual(
+    lists,
+    Array.from({ length: 3 }, () => ['plugin list --json --marketplace=personal', 'plugin list --json']).flat(),
+    'every scoped refusal is followed by the full list',
+  );
+  assert.equal(calls.includes('plugin --help'), false, 'a settled fallback needs no capability probe');
+});
+test('a Codex plugin whose scoped and full lists both fail stays on its recorded version without a duplicate skill', async () => {
+  let fail = false;
+  const { home, calls, first, second, recorded } = await refreshWithPluginLists((scoped, state) => {
+    if (fail) return timedOut();
+    // The first install confirms its add on the third list; fail from the second run on.
+    const answer = state();
+    if (scoped && JSON.parse(answer.stdout).installed.length) fail = true;
+    return answer;
+  });
+  assert.equal(first.plugin.active, true, JSON.stringify(first.plugin));
+  assert.deepEqual(second.plugin, { active: false, blockNative: true, retained: true, reason: 'Codex plugin state cannot be confirmed' });
+  assert.equal(
+    calls.some((call) => /^plugin (remove|add) /.test(call)),
+    false,
+  );
+  assert.deepEqual(calls, ['plugin list --json --marketplace=personal', 'plugin list --json', 'plugin --help']);
+  assert.equal(recorded, '0.1.0+codex.0000000000000000', 'an unconfirmed state records no refresh');
+  await assert.rejects(access(join(home, '.codex', 'skills', 'offload_economy', 'SKILL.md')), /ENOENT/);
 });
 test('Codex preserves an invalid marketplace rather than treating malformed entries as available', async () => {
   const home = await mkdtemp(`${tmpdir()}/offload-plugin-`);
