@@ -12,7 +12,8 @@ import { MAX_MESSAGE_CHARS, MAX_TOOL_ARGUMENT_CHARS, MAX_TOOL_CALLS, validToolId
  * preserving message order.  Replacing a message rewrites every byte after it,
  * so a provider prefix cache misses and the whole suffix is written again:
  * retention elides in batches, down to half its limit, rather than one result
- * per append. */
+ * per append. When the retained recent results alone exceed the limit, a pass
+ * waits for a worthwhile batch instead (see ELISION_BATCH_DIVISOR). */
 export class AgentContext {
   constructor(
     messages = [],
@@ -297,6 +298,14 @@ function pinnedReadIndexes(messages) {
   }
   return pinned;
 }
+/**
+ * A retention pass that cannot reach its target runs only when it frees at
+ * least half the limit and at least 1/ELISION_BATCH_DIVISOR of what it leaves,
+ * so passes are several tool results apart rather than one per append.
+ */
+export const ELISION_BATCH_DIVISOR = 2;
+/** Tool output past this many times the limit is elided whatever the batch size, so the context stays bounded. */
+export const ELISION_HARD_FACTOR = 4;
 const unpinnedFirst = (indexes, pinned) =>
   pinned?.size ? [...indexes.filter((index) => !pinned.has(index)), ...indexes.filter((index) => pinned.has(index))] : indexes;
 function elideMessages(messages, maxToolChars, keepRecentToolResults, pinReads = false) {
@@ -321,10 +330,29 @@ function elideMessages(messages, maxToolChars, keepRecentToolResults, pinReads =
     message.elided = true;
     chars -= original.length - message.content.length;
   };
+  // Plan the pass before running it. When the retained recent results alone
+  // exceed the limit (large reads: 8 results of 24,000 characters are twice
+  // the default limit), exactly one older result becomes eligible per append.
+  // Eliding it at once frees little and rewrites the provider's prompt cache on
+  // every turn (field evidence: 26 rewrites in 34 read-only turns, $4.66 with
+  // no edit). Such a pass waits until it frees a worthwhile batch.
+  const planned = [];
+  let after = chars;
   for (const [message, index] of eligible) {
-    if (chars <= target) break;
-    if (!pinned.has(index) && canElideToolResult(message)) elide(message);
+    if (after <= target) break;
+    if (pinned.has(index) || !canElideToolResult(message)) continue;
+    planned.push(message);
+    after -= message.content.length - toolOutputElisionMarker(message.content.length).length;
   }
+  const freed = chars - after;
+  // Never deferred while a pinned read is in line: waiting would hand the
+  // last-resort pass below a pinned read that an unpinned result should cover.
+  const worthwhile =
+    after <= target ||
+    eligible.some(([message, index]) => pinned.has(index) && canElideToolResult(message)) ||
+    freed >= Math.max(maxToolChars - target, Math.ceil(after / ELISION_BATCH_DIVISOR)) ||
+    chars > ELISION_HARD_FACTOR * maxToolChars;
+  if (worthwhile) for (const message of planned) elide(message);
   // Pinned reads are a last resort: only while still over the limit itself,
   // and only down to that limit rather than half of it.
   for (const [message, index] of eligible) {

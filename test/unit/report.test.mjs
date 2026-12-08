@@ -310,13 +310,133 @@ test('a classified environment failure is reported as such and is not offered fo
   assert.match(command, /verifier environment: command 'vitest' not found/);
   assert.doesNotMatch(command, /node_modules was not linked/);
 });
-test('cap stops with in-scope work offer continue and apply; empty ones do not', () => {
+test('cap stops with in-scope work offer continue and apply; an empty TIMEOUT offers neither and an empty BUDGET only continue', () => {
   const base = { id: 'oj-cap', status: 'BUDGET', workspacePath: '/w', files: [{ path: 'src/a.js', status: 'M' }] };
   assert.match(compactReport(base), /next: .*continue.*apply/);
   assert.match(compactReport(base), /next: .*repair/);
-  assert.doesNotMatch(compactReport({ ...base, files: [] }), /continue|apply/);
+  assert.doesNotMatch(compactReport(base), /no edits yet/);
+  assert.doesNotMatch(compactReport({ ...base, status: 'TIMEOUT', files: [] }), /continue|apply|no edits yet/);
+  // A BUDGET stop before the first edit keeps its conversation: continue, never apply.
+  const empty = compactReport({ ...base, files: [] });
+  assert.match(empty, /^next: .*\bcontinue$/m);
+  assert.doesNotMatch(empty, /apply/);
+  assert.match(
+    empty,
+    /^no edits yet: the worker stopped before its first edit\. offload_continue with extraUsd keeps what it read in the conversation \(a fresh job pays for those reads again\), and tells it to start editing\. If the reads were too large for the cap, start a fresh job with :START-END ranges instead\.$/m,
+  );
   assert.doesNotMatch(compactReport({ ...base, applied: true }), /continue|apply \(/);
   assert.doesNotMatch(compactReport({ ...base, scopeViolations: ['x'] }), /continue|apply \(/);
+  for (const blocked of [
+    { files: [], scopeViolations: ['x'] },
+    { files: [], rounds: 2 },
+    { files: [], budgetFinishRecovery: 'queued' },
+    { files: [], mode: 'report' },
+  ])
+    assert.doesNotMatch(compactReport({ ...base, ...blocked }), /no edits yet|next: .*\bcontinue\b/, JSON.stringify(blocked));
+});
+test('a reservation stop before the first edit names what the next request reserves and never offers a repair', () => {
+  const budgetReservation = {
+    conservativeInputTokens: 140_287,
+    conservativeInputUsd: 0.3507175,
+    minOutputTokens: 16,
+    minOutputUsd: 0.00016,
+    remainingUsd: 0.34,
+    requiredUsd: 0.3508775,
+    shortfallUsd: 0.0108775,
+    projection: 'deep-tool-elision',
+    elidedToolResults: 8,
+  };
+  const job = {
+    id: 'oj-reads',
+    status: 'BUDGET',
+    workspacePath: '/w',
+    files: [],
+    turns: 34,
+    costUsd: 4.659788,
+    budget: { maxTurns: 80, maxUsd: 5 },
+    budgetStop: { cap: 'reservation', turns: 34, maxTurns: 80, costUsd: 4.659788, maxUsd: 5 },
+    budgetReservation,
+  };
+  const report = compactReport(job);
+  assert.match(report, /^budget stop: the remaining \$0\.34 cannot fund the next request/m);
+  assert.match(
+    report,
+    /^no edits yet: .*The next request alone reserves about \$0\.35, so raise by several times that\. If the reads were too large/m,
+  );
+  assert.match(report, /^next: offload_job \{jobId:"oj-reads", include:"diff"\} · continue$/m);
+  // With edits the same stop offers continue and apply, and still no repair: it could not raise the cap.
+  const withWork = compactReport({ ...job, files: [{ path: 'src/a.js', status: 'M' }] });
+  assert.match(withWork, /^next: .*continue.*apply/m);
+  assert.doesNotMatch(withWork, /^next: .*\brepair\b/m);
+  assert.doesNotMatch(withWork, /no edits yet/);
+  // A turn-cap stop asks for turns.
+  assert.match(
+    compactReport({ ...job, budgetStop: { ...job.budgetStop, cap: 'turns' }, budgetReservation: undefined }),
+    /^no edits yet: .*offload_continue with extraTurns keeps what it read/m,
+  );
+});
+test('a verifier that failed on a formatter check points at applyThenVerifyFormat, and a format record is reported', () => {
+  const job = {
+    id: 'oj-fmt',
+    status: 'VERIFY_FAILED',
+    workspacePath: '/w',
+    testCommand: 'npx prettier --check docs/CLASSROOM.md',
+    files: [{ path: 'docs/CLASSROOM.md', status: 'M' }],
+    verify: {
+      command: 'npx prettier --check docs/CLASSROOM.md',
+      verdict: 'FAIL',
+      result: {
+        code: 1,
+        sandbox: 'macos',
+        stdout: 'Checking formatting...\n',
+        stderr: '[warn] docs/CLASSROOM.md\n[warn] Code style issues found in the above file. Run Prettier with --write to fix.\n',
+      },
+    },
+  };
+  const hint =
+    /^formatter check: the verifier output is a formatter's check mode .*offload_apply with applyThenVerify `npx prettier --check docs\/CLASSROOM\.md` and applyThenVerifyFormat set to that formatter's write command on the job's files \(docs\/CLASSROOM\.md\): the server formats the result in a private copy, applies it, runs the check, and reverts if it fails\.$/m;
+  assert.match(compactReport(job), hint);
+  assert.match(
+    compactReport({ ...job, status: 'FAILED', failureKind: 'no-finish' }),
+    hint,
+    'the diagnostic verifier of a FAILED job counts too',
+  );
+  for (const not of [
+    { applied: true },
+    { files: [] },
+    { scopeViolations: ['x'] },
+    { mode: 'report' },
+    { verify: { ...job.verify, result: { code: 1, sandbox: 'macos', stderr: 'AssertionError: expected 1 to equal 2\n' } } },
+    { verify: { ...job.verify, verdict: 'PASS' } },
+    { applyFormat: { command: 'npx prettier --write docs/CLASSROOM.md', changed: ['docs/CLASSROOM.md'] } },
+  ])
+    assert.doesNotMatch(compactReport({ ...job, ...not }), /^formatter check:/m, JSON.stringify(not).slice(0, 60));
+  const formatted = compactReport({
+    ...job,
+    applyFormat: { command: 'npx prettier --write docs/CLASSROOM.md', changed: ['docs/CLASSROOM.md'], at: '2026-12-08T21:57:44.421Z' },
+  });
+  assert.match(
+    formatted,
+    /^apply format: `npx prettier --write docs\/CLASSROOM\.md` rewrote 1 job file before applying \(docs\/CLASSROOM\.md\); the retained diff and its revert patch are the formatted result$/m,
+  );
+  assert.doesNotMatch(compactReport({ ...job, applyFormat: { command: 'fmt', changed: [] } }), /^apply format:/m);
+  assert.doesNotMatch(compactReport({ ...job, applyFormat: 'bogus' }), /^apply format:/m);
+  // A reverted applyThenVerify whose output is a formatter check says how to retry.
+  const reverted = compactReport({
+    ...job,
+    verify: undefined,
+    applyVerify: {
+      command: 'npx prettier --check docs/CLASSROOM.md',
+      outcome: 'FAILED',
+      exitCode: 1,
+      reverted: true,
+      outputTail: '[warn] Code style issues found in the above file. Run Prettier with --write to fix.',
+    },
+  });
+  assert.match(
+    reverted,
+    /^applyThenVerify FAILED .*The output is a formatter's check mode: call offload_apply again with applyThenVerifyFormat/m,
+  );
 });
 test('a cap-stopped job with a configured verifier explains that finish is the boundary and points a late apply at applyThenVerify', () => {
   const report = compactReport({

@@ -529,10 +529,111 @@ test('continue raises the dollar cap, honors the repair-round limit, and refuses
       budget,
     });
     assert.equal((await emptyStop.settle(e.jobId)).status, 'BUDGET');
-    await assert.rejects(() => emptyStop.manager.continue(e.jobId, { extraTurns: 5 }), /no in-scope changes to continue from/);
-    assert.doesNotMatch((await emptyStop.manager.job(e.jobId)).report, /next: .*\bcontinue\b/);
+    // A BUDGET stop before the first edit keeps its conversation, so it may be continued (the next test covers it).
+    assert.match((await emptyStop.manager.job(e.jobId)).report, /next: .*\bcontinue\b/);
+    await emptyStop.manager.continue(e.jobId, { extraTurns: 5 });
+    assert.equal((await emptyStop.settle(e.jobId)).status, 'BUDGET');
+    assert.equal((await emptyStop.manager.store.get(e.jobId)).rounds, 1);
   } finally {
     for (const h of [money, clock, noRounds, verifyFail, emptyStop]) cleanup(h.repo);
+  }
+});
+
+test('a BUDGET stop before the first edit continues: the raise must fund the next request, and the worker is told to start editing', async () => {
+  // The field stop: $4.66 of $5 spent in 34 read-only turns, $0.34 left against a $0.35 reservation.
+  const budgetReservation = {
+    conservativeInputTokens: 140_287,
+    conservativeInputUsd: 0.3507175,
+    minOutputTokens: 16,
+    minOutputUsd: 0.00016,
+    remainingUsd: 0.34,
+    requiredUsd: 0.3508775,
+    shortfallUsd: 0.0108775,
+    projection: 'deep-tool-elision',
+    elidedToolResults: 8,
+  };
+  const reading = await harness({
+    worker: async (job, run) =>
+      run === 1
+        ? { status: 'BUDGET', turns: 34, costUsd: 4.66, budgetCap: 'reservation', budgetReservation }
+        : (writeSrc(job, 'work.js'), { status: 'DONE', turns: 3, costUsd: 0.4 }),
+    verify: pass,
+  });
+  const stalled = await harness({ worker: async () => ({ status: 'TIMEOUT', turns: 2, costUsd: 0.1 }), verify: pass });
+  try {
+    const budget = { maxTurns: 80, maxUsd: 5, timeoutMinutes: 5 };
+    const { jobId } = await reading.manager.start({
+      task: 'read then edit',
+      ownedPaths: ['src/**'],
+      repoPath: reading.repo,
+      testCommand: 'npm test',
+      budget,
+    });
+    const stopped = await reading.settle(jobId);
+    assert.equal(stopped.status, 'BUDGET');
+    assert.deepEqual(stopped.files ?? [], [], 'nothing was edited');
+    assert.equal(
+      (await reading.manager.store.get(jobId)).budgetReservation.requiredUsd,
+      0.3508775,
+      'the real stop record carries the reservation',
+    );
+    assert.match(
+      stopped.report,
+      /^no edits yet: the worker stopped before its first edit\. offload_continue with extraUsd keeps what it read in the conversation .*The next request alone reserves about \$0\.35, so raise by several times that\./m,
+    );
+    assert.match(stopped.report, /^next: .*\bcontinue\b/m);
+    // The remaining $0.34 cannot fund a request, so a repair round would stop the same way.
+    assert.doesNotMatch(stopped.report, /^next: .*\brepair\b/m);
+
+    await assert.rejects(() => reading.manager.continue(jobId), /a BUDGET stop needs extraTurns and\/or extraUsd/);
+    await assert.rejects(
+      () => reading.manager.continue(jobId, { extraTurns: 5 }),
+      /the raised budget leaves \$0\.34, below the \$0\.35 the next request of this conversation reserves; pass extraUsd of at least 0\.02/,
+    );
+    await assert.rejects(
+      () => reading.manager.continue(jobId, { extraUsd: 0.01 }),
+      /below the \$0\.35 the next request of this conversation reserves/,
+    );
+    const refused = await reading.manager.store.get(jobId);
+    assert.equal(refused.rounds ?? 0, 0, 'a refused raise spends no round');
+    assert.equal(refused.status, 'BUDGET');
+    assert.equal(refused.budget.maxUsd, 5);
+    assert.equal(reading.counters.runs, 1);
+
+    await reading.manager.continue(jobId, { extraUsd: 2, note: 'start with src/work.js' });
+    const done = await reading.settle(jobId);
+    assert.equal(done.status, 'DONE_VERIFIED');
+    assert.equal(reading.counters.runs, 2);
+    const [task, note] = reading.counters.defects[1];
+    assert.match(task, /stopped at its cost or turn cap before you changed any file/);
+    assert.match(task, /What you read is still in this conversation: do not read those files again/);
+    assert.match(task, /Start editing in this response/);
+    assert.doesNotMatch(task, /partial work is already in the workspace/, 'there is no partial work to point at');
+    assert.equal(note, "Primary's note: start with src/work.js");
+    const stored = await reading.manager.store.get(jobId);
+    assert.equal(stored.budget.maxUsd, 7);
+    assert.equal(stored.rounds, 1);
+    assert.deepEqual(
+      stored.files.map((file) => file.path),
+      ['src/work.js'],
+    );
+    assert.doesNotMatch(done.report, /^no edits yet/m);
+
+    // A TIMEOUT with nothing in scope is still refused: the clock, not the reads, stopped it.
+    const t = await stalled.manager.start({
+      task: 'stall',
+      ownedPaths: ['src/**'],
+      repoPath: stalled.repo,
+      testCommand: 'npm test',
+      budget,
+    });
+    const timedOut = await stalled.settle(t.jobId);
+    assert.equal(timedOut.status, 'TIMEOUT');
+    await assert.rejects(() => stalled.manager.continue(t.jobId), /no in-scope changes to continue from/);
+    assert.doesNotMatch(timedOut.report, /^next: .*\bcontinue\b/m);
+    assert.doesNotMatch(timedOut.report, /^no edits yet/m);
+  } finally {
+    for (const h of [reading, stalled]) cleanup(h.repo);
   }
 });
 

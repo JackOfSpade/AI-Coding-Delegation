@@ -200,6 +200,15 @@ const finishArgumentsCorrection = (problems) =>
   `finish arguments are invalid: ${problems.join('; ')}. Your edits are retained. Do not redo them. Fix only what is listed and call finish alone; the smallest valid call is {"summary":"Implemented the requested changes."}`;
 const NO_FINISH_REMINDER =
   'No tool was called, and prose does not complete the job. Your edits are retained. If your in-scope work is complete, call finish as the only tool call now; otherwise make the remaining tool calls first.';
+// An empty response (no text, no call) is not prose, and it usually follows a
+// tool call that just failed. Field evidence: a worker whose last edit_file was
+// refused answered four times with nothing, was told each time that "prose
+// does not complete the job", and lost a round and its continuation.
+export const EMPTY_RESPONSE_REMINDER =
+  'Your last response was empty: no text and no tool call, and that does not complete the job. Your edits are retained. If a tool call just failed, do not stop there: correct it, send it as a smaller call, or leave that change out. If your in-scope work is complete, or you cannot make the remaining change, call finish as the only tool call now and name anything left undone in finish.concerns; otherwise make the remaining tool calls first.';
+// A reminder is never given twice in a row (the same stop again is the
+// worker's), but a worker that went back to work after one earns another later.
+export const MAX_NO_FINISH_RECOVERIES = 2;
 // A report worker that ends a turn in prose has usually written its answer; one reminder
 // asks it to put that text in finish rather than losing the round.
 const reportNoFinishReminder = (reviewPacketRequired) =>
@@ -671,7 +680,9 @@ export class AgentLoop {
     let reviewPacketCheck;
     // A report finish with a summary but no detailed report gets one ask for it.
     let missingReportAskUsed = false;
-    let noFinishRecoveryUsed = false;
+    let noFinishRecoveries = 0;
+    // Re-armed by any later turn that ran its tool calls.
+    let noFinishRecoveryArmed = true;
     // Finite non-report budgets only: what each completed request cost and
     // what the next one had to reserve, for the outlook on the reservation.
     const budgetTurns = [];
@@ -1499,7 +1510,8 @@ export class AgentLoop {
           // the worker's. A cap or filter stop has its own handling above and below.
           const recoverNoFinish =
             directWriteSucceeded &&
-            !noFinishRecoveryUsed &&
+            noFinishRecoveryArmed &&
+            noFinishRecoveries < MAX_NO_FINISH_RECOVERIES &&
             !cappedFinishRecoveryUsed &&
             !budgetFinishRecovery &&
             !reportFinalizationUsed &&
@@ -1510,7 +1522,8 @@ export class AgentLoop {
           const recoverReportNoFinish =
             this.reportMode &&
             !directWriteSucceeded &&
-            !noFinishRecoveryUsed &&
+            noFinishRecoveryArmed &&
+            noFinishRecoveries < MAX_NO_FINISH_RECOVERIES &&
             !cappedFinishRecoveryUsed &&
             !budgetFinishRecovery &&
             !reportFinalizationUsed &&
@@ -1519,17 +1532,28 @@ export class AgentLoop {
             providerFinishReason !== 'length' &&
             providerFinishReason !== 'content_filter';
           if (recoverReportNoFinish) {
-            noFinishRecoveryUsed = true;
+            noFinishRecoveryArmed = false;
+            noFinishRecoveries++;
             await this.context.addBatch([assistant, { role: 'user', content: reportNoFinishReminder(!!this.checkReviewPacket) }]);
             await this.context.flush();
             await this.progress?.({ turn, usage: totalUsage, costUsd: this.meter.usd, action: 'provider_report_no_finish_recover' });
             continue;
           }
           if (recoverNoFinish) {
-            noFinishRecoveryUsed = true;
-            await this.context.addBatch([assistant, { role: 'user', content: NO_FINISH_REMINDER }]);
+            noFinishRecoveryArmed = false;
+            noFinishRecoveries++;
+            const emptyResponse = !text.trim();
+            await this.context.addBatch([
+              assistant,
+              { role: 'user', content: emptyResponse ? EMPTY_RESPONSE_REMINDER : NO_FINISH_REMINDER },
+            ]);
             await this.context.flush();
-            await this.progress?.({ turn, usage: totalUsage, costUsd: this.meter.usd, action: 'provider_no_finish_recover' });
+            await this.progress?.({
+              turn,
+              usage: totalUsage,
+              costUsd: this.meter.usd,
+              action: emptyResponse ? 'provider_empty_response_recover' : 'provider_no_finish_recover',
+            });
             continue;
           }
           // A large write cut off by the cap is the output-cap failure even
@@ -1853,6 +1877,8 @@ export class AgentLoop {
         }
         if (this.signal?.aborted) return outcome(stopped(), turn);
         if (deadline.signal.aborted) return outcome('TIMEOUT', turn, { error: 'Agent wall clock deadline exceeded' });
+        // The worker went back to work, so a later prose or empty stop is a new one.
+        noFinishRecoveryArmed = true;
         await this.progress?.({
           turn,
           usage: totalUsage,

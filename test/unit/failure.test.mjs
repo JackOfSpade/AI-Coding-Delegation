@@ -338,7 +338,11 @@ test('the worker hint is a fixed string chosen by pattern and never echoes the m
   assert.ok(!hint.includes('secret'));
   assert.equal(
     toolErrorHint(new Error('Refusing edit without prior read: a.js')),
-    'read_file the file again first; every successful edit or write clears the earlier read',
+    'read_file the file first; after that your own edits and writes keep it editable',
+  );
+  assert.equal(
+    toolErrorHint(new Error('edit arguments are too large (over 64000 characters)')),
+    'old_string or new_string is over the size limit for one edit; send a smaller edit, and never pad a table cell or line with a run of spaces',
   );
   assert.equal(
     toolErrorHint(new Error('old_string must match exactly once (matched 3)')),

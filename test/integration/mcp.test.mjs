@@ -129,6 +129,9 @@ test('MCP lists exact tools, initializes, pings and dispatches', async () => {
     pluginVersionRefresh: true,
     queuedRecoveryContinue: true,
     assertionRepairFromVerify: true,
+    applyThenVerifyFormat: true,
+    noEditBudgetContinue: true,
+    readCostWarning: true,
   });
   assert.ok(
     values.some((value) => value.id === null && value.result?.tools),
@@ -454,8 +457,18 @@ test('MCP exposes applyThenVerify, forwards it with the request signal only when
     [19, { applyThenVerify: 'npm test', applyThenVerifyTolerate: [''] }],
     [20, { applyThenVerify: 'npm test', applyThenVerifyTolerate: ['x'.repeat(501)] }],
     [21, { applyThenVerify: 'npm test', applyThenVerifyTolerate: Array.from({ length: 51 }, (_, index) => `t${index}`) }],
+    [23, { verifiedBy: 'ran prettier in the primary', applyThenVerifyFormat: 'npx prettier --write src/a.js' }],
+    [24, { applyThenVerify: 'npm test', applyThenVerifyFormat: '' }],
+    [25, { applyThenVerify: 'npm test', applyThenVerifyFormat: 'x'.repeat(8193) }],
+    [26, { applyThenVerify: 'npm test', applyThenVerifyFormat: 7 }],
   ])
     call(id, { jobId: 'j', apply: true, ...extra });
+  call(22, {
+    jobId: 'j',
+    apply: true,
+    applyThenVerify: 'npx prettier --check src/a.js',
+    applyThenVerifyFormat: 'npx prettier --write src/a.js',
+  });
   await new Promise((resolve) => setTimeout(resolve, 30));
   const values = responseValues(wire);
   const tool = values.find((value) => value.id === 1).result.tools.find((candidate) => candidate.name === 'offload_apply');
@@ -472,11 +485,26 @@ test('MCP exposes applyThenVerify, forwards it with the request signal only when
   assert.deepEqual(properties.applyThenVerifyTolerate.items, { type: 'string', minLength: 1, maxLength: 500 });
   assert.match(properties.applyThenVerifyTolerate.description, /environment-only/);
   assert.equal(properties.unsafePolicyOnlyVerifier.type, 'boolean');
+  assert.deepEqual(
+    {
+      type: properties.applyThenVerifyFormat.type,
+      min: properties.applyThenVerifyFormat.minLength,
+      max: properties.applyThenVerifyFormat.maxLength,
+    },
+    { type: 'string', min: 1, max: 8192 },
+  );
+  assert.match(properties.applyThenVerifyFormat.description, /BEFORE applying/);
+  assert.match(properties.applyThenVerifyFormat.description, /may only rewrite files this job changed/);
+  assert.match(properties.applyThenVerifyFormat.description, /health reports applyThenVerifyFormat/);
   assert.deepEqual(tool.inputSchema.required, ['jobId']);
   assert.equal(tool.inputSchema.additionalProperties, false);
   assert.match(tool.description, /applyThenVerify/);
   assert.match(tool.description, /`applied` field/);
-  assert.equal(applied.length, 5, 'every misuse is rejected before core.apply');
+  assert.equal(applied.length, 6, 'every misuse is rejected before core.apply');
+  assert.deepEqual(Object.keys(applied[5][1]).sort(), ['apply', 'applyThenVerify', 'applyThenVerifyFormat', 'repoPath', 'signal']);
+  assert.equal(applied[5][1].applyThenVerifyFormat, 'npx prettier --write src/a.js');
+  for (let id = 23; id <= 26; id += 1) assert.equal(values.find((value) => value.id === id).result.isError, true, `call ${id}`);
+  assert.match(JSON.stringify(values.find((value) => value.id === 23)), /applyThenVerifyFormat requires applyThenVerify/);
   assert.deepEqual(Object.keys(applied[0][1]).sort(), ['apply', 'applyThenVerify', 'repoPath', 'signal']);
   assert.equal(applied[0][1].applyThenVerify, 'npm test');
   assert.ok(applied[0][1].signal instanceof AbortSignal, 'the request signal reaches the command so a cancel reverts');

@@ -571,8 +571,110 @@ test('a report job echoes its read size and retention, and warns when the declar
       wide.budgetSizing.warnings.some((w) => /declared reads \(~\d+ chars\) exceed .*\(400000 chars\); split the report package/.test(w)),
     );
     const write = await core.start({ task: 'write', ownedPaths: ['docs/a.md'], relevantPaths: ['docs/a.md'], repoPath: path });
-    assert.equal(write.budgetSizing.readChars, undefined);
+    // A write job echoes them too: its worker keeps the declared reads, within the lower write ceiling.
+    assert.equal(write.budgetSizing.readChars, 200_000 + 33 * 8);
+    assert.equal(write.budgetSizing.retentionChars, 240_000);
+    assert.ok(!write.budgetSizing.warnings.some((w) => /declared reads/.test(w)), 'no price is known here, so no cost warning');
     for (const id of [small.jobId, wide.jobId, write.jobId]) await core.wait(id, { repoPath: path, timeoutSec: TERMINAL_WAIT_SEC });
+  } finally {
+    await core.shutdown();
+    await rm(path, { recursive: true, force: true });
+  }
+});
+
+test('a write job start warns first when its declared reads are large for maxUsd, and sizes retention to them', async () => {
+  const path = await repo('offload-core-read-cost-');
+  await mkdir(join(path, 'docs'));
+  // Two 240 KB notes: twice what a write worker keeps in context.
+  for (const name of ['a', 'b']) await writeFile(join(path, 'docs', `${name}.md`), ('x'.repeat(99) + '\n').repeat(2_400));
+  await writeFile(join(path, 'docs', 'small.md'), ('y'.repeat(99) + '\n').repeat(1_200));
+  await writeFile(join(path, 'out.md'), 'out\n');
+  execFileSync('git', ['-C', path, 'add', '.']);
+  execFileSync('git', ['-C', path, 'commit', '-qm', 'docs']);
+  const isolation = { create: createIsolatedWorktree, open: openIsolatedWorktree, cleanup: cleanupIsolatedWorktree };
+  const pricingTable = {
+    fetched_at: '2026-10-01',
+    models: {
+      'test-model': {
+        usd_per_1m: {
+          input_cache_hit: { off_peak: 0.1, peak: 0.1 },
+          input_cache_miss: { off_peak: 1, peak: 2 },
+          input_cache_write: { off_peak: 2.5, peak: 2.5 },
+          output: { off_peak: 10, peak: 10 },
+        },
+      },
+    },
+  };
+  const contexts = [];
+  const core = createCore({
+    config: { loaded, pricingTable, resolveKey: () => 'credential', isolation },
+    isolation,
+    worker: {
+      run: async (job) => {
+        contexts.push(job.budgetSizing?.retentionChars);
+        return { status: 'DONE', report: 'done' };
+      },
+    },
+  });
+  const readCost = (started) => started.budgetSizing.warnings.filter((w) => /^declared reads \(/.test(w));
+  // The jobs own the same file, so each one settles before the next starts.
+  const settled = async (input) => {
+    const started = await core.start(input);
+    const done = await core.wait(started.jobId, { repoPath: path, timeoutSec: TERMINAL_WAIT_SEC });
+    assert.deepEqual(done.budgetSizing.warnings, started.budgetSizing.warnings, 'the stored job keeps the start warnings');
+    return started;
+  };
+  try {
+    const large = await settled({
+      task: 'rewrite out.md from both notes',
+      ownedPaths: ['out.md'],
+      relevantPaths: ['docs/a.md', 'docs/b.md'],
+      budget: { maxUsd: 5 },
+      repoPath: path,
+    });
+    // Both files in full, plus a short truncation marker per extra read_file page.
+    assert.ok(large.budgetSizing.readChars > 480_000 && large.budgetSizing.readChars < 481_000, String(large.budgetSizing.readChars));
+    assert.equal(large.budgetSizing.retentionChars, 240_000);
+    assert.equal(readCost(large).length, 1, JSON.stringify(large.budgetSizing.warnings));
+    assert.equal(large.budgetSizing.warnings[0], readCost(large)[0], 'first, so the bounded echo never drops it');
+    assert.match(
+      readCost(large)[0],
+      /^declared reads \(~481 KB, about 137k tokens\) are large for budget\.maxUsd 5: .* is estimated at \$\d+\.\d\d \((2[5-9]|[3-9]\d)% of maxUsd\) before any edit, and they exceed the 240 KB a worker keeps in context/,
+    );
+    // The same reads narrowed to ranges, and a note the cap affords, start without the warning.
+    const ranged = await settled({
+      task: 'rewrite out.md from two sections',
+      ownedPaths: ['out.md'],
+      relevantPaths: ['docs/a.md:1-300', 'docs/b.md:1-300'],
+      budget: { maxUsd: 5 },
+      repoPath: path,
+    });
+    assert.deepEqual(readCost(ranged), []);
+    assert.equal(ranged.budgetSizing.retentionChars, ranged.budgetSizing.readChars + 48_000);
+    const small = await settled({
+      task: 'rewrite out.md from the short note',
+      ownedPaths: ['out.md'],
+      relevantPaths: ['docs/small.md'],
+      budget: { maxUsd: 5 },
+      repoPath: path,
+    });
+    assert.deepEqual(readCost(small), []);
+    assert.equal(small.budgetSizing.retentionChars, small.budgetSizing.readChars + 48_000);
+    // A small cap on reads that fit in context is still warned about, without the retention clause.
+    const tight = await settled({
+      task: 'rewrite out.md from the short note',
+      ownedPaths: ['out.md'],
+      relevantPaths: ['docs/small.md'],
+      budget: { maxUsd: 0.25 },
+      repoPath: path,
+    });
+    assert.equal(readCost(tight).length, 1, JSON.stringify(tight.budgetSizing.warnings));
+    assert.doesNotMatch(readCost(tight)[0], /keeps in context/);
+    assert.deepEqual(
+      [...contexts].sort((a, b) => a - b),
+      [large, ranged, small, tight].map((started) => started.budgetSizing.retentionChars).sort((a, b) => a - b),
+      'each worker is handed the retention its start echoed',
+    );
   } finally {
     await core.shutdown();
     await rm(path, { recursive: true, force: true });
@@ -1379,6 +1481,9 @@ test('a no-id server listing does not bind its incidental cwd as a repository', 
     pluginVersionRefresh: true,
     queuedRecoveryContinue: true,
     assertionRepairFromVerify: true,
+    applyThenVerifyFormat: true,
+    noEditBudgetContinue: true,
+    readCostWarning: true,
   });
   assert.match(result.health.server.buildHash, /^sha256:[0-9a-f]{64}$/);
   assert.match(result.health.server.skillHash, /^sha256:[0-9a-f]{64}$/);

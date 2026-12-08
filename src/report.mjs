@@ -17,6 +17,7 @@ import {
   safeToolFailure,
 } from './failure.mjs';
 import { formatDuration, sanitizeTiming, timingTotals } from './timing.mjs';
+import { looksLikeFormatterCheck, publicApplyFormat } from './apply-verify.mjs';
 import { isVerifierEnvironmentKind, tsxIpcEnvironment } from './verify-env.mjs';
 
 /** The next-action advice, gated exactly as JobManager.repair()/offload_apply enforce. */
@@ -46,9 +47,12 @@ function nextActionLines(job, { reportMode, violations, files, continuationReaso
   const continueAvailable = roundBase && !continuationReason;
   // The cumulative caps bind a repair (it is no way around a spent cap) but not
   // a continuation, which raises them.
+  // A reservation stop is spent too: what is left cannot fund the next request,
+  // so a repair round would end on the same stop without a provider call.
   const budgetSpent =
     (job.budget?.maxTurns != null && (job.turns || 0) >= job.budget.maxTurns) ||
-    (job.budget?.maxUsd != null && (job.costUsd || 0) >= job.budget.maxUsd);
+    (job.budget?.maxUsd != null && (job.costUsd || 0) >= job.budget.maxUsd) ||
+    (job.status === 'BUDGET' && job.budgetStop?.cap === 'reservation');
   if (
     !reportMode &&
     !violations.length &&
@@ -85,14 +89,16 @@ function nextActionLines(job, { reportMode, violations, files, continuationReaso
   // A cap stop is not a failure of the work: keep it and let the primary
   // raise the cap. A FAILED round the worker itself ended (loop, no finish,
   // output cap) is resumable too, by the same gate the server enforces.
-  // Offered only when there is in-scope work worth keeping.
+  // Offered only when there is something worth keeping: in-scope work, or the
+  // conversation of a BUDGET stop that came before the first edit.
   const capStop = job.status === 'BUDGET' || job.status === 'TIMEOUT';
+  const noEditBudgetStop = !reportMode && job.status === 'BUDGET' && !files.length;
   if (
     !reportMode &&
     !violations.length &&
     mutationSettled &&
     (capStop || continuableFailure(job)) &&
-    (files.length || retryableTranscriptFailure(job)) &&
+    (files.length || noEditBudgetStop || retryableTranscriptFailure(job)) &&
     continueAvailable
   ) {
     nextActions.push(!capStop && budgetSpent ? 'continue (extraTurns/extraUsd needed: the cumulative budget is spent)' : 'continue');
@@ -417,6 +423,27 @@ export function compactReport(job, { detail = 'full', stall, spend } = {}) {
         }`
       : '';
   const applyVerify = !reportMode ? applyVerifyLines(job.applyVerify, lean) : '';
+  const applyFormat = !reportMode ? applyFormatLine(job.applyFormat) : '';
+  // A formatter's check mode failed the job's own verifier: the diff may be
+  // right and merely unformatted, which format-then-check settles in one call.
+  const formatterCheck =
+    !reportMode &&
+    job.applied !== true &&
+    !applyRunning &&
+    !job.applyFormat &&
+    files.length > 0 &&
+    !violations.length &&
+    job.verify?.verdict === 'FAIL' &&
+    looksLikeFormatterCheck([job.verify.result?.stdout, job.verify.result?.stderr].filter((part) => typeof part === 'string').join('\n'))
+      ? `formatter check: the verifier output is a formatter's check mode (files not formatted), which says nothing about behaviour. If that is the only failure, review the diff, then offload_apply with applyThenVerify ${
+          typeof job.testCommand === 'string' && job.testCommand.trim() ? `\`${scalar(job.testCommand).slice(0, 300)}\`` : '(your check)'
+        } and applyThenVerifyFormat set to that formatter's write command on the job's files (${files
+          .slice(0, 8)
+          .map((file) => scalar(file.path))
+          .join(
+            ' ',
+          )}${files.length > 8 ? ' ...' : ''}): the server formats the result in a private copy, applies it, runs the check, and reverts if it fails.`
+      : '';
   const summary = job.summary ? `worker summary: ${scalar(job.summary).slice(0, lean ? 300 : 1500)}` : '';
   const concerns =
     Array.isArray(job.concerns) && job.concerns.length
@@ -514,7 +541,9 @@ export function compactReport(job, { detail = 'full', stall, spend } = {}) {
     pluginVersionLine,
     autoExtensionLine(job.budgetSizing),
     appliedUnverified,
+    applyFormat,
     applyVerify,
+    formatterCheck,
     limitation,
     unsafeVerifier,
     workspaceCleanup,
@@ -531,6 +560,8 @@ export function compactReport(job, { detail = 'full', stall, spend } = {}) {
     failureDiagnostics &&
       budgetStop &&
       (continuationReason ? budgetStop.replace(/(?: Turns, not USD, stopped it:| Continue with|; continue with).*$/, '.') : budgetStop),
+    // Only beside the continue it explains, so it never contradicts a blocked continuation.
+    !reportMode && job.status === 'BUDGET' && !files.length && nextActions.includes('continue') && noEditBudgetLine(job),
     skippedConfiguredVerifier,
     continuationLine,
     // Directly before `error:`, which it explains.
@@ -703,6 +734,13 @@ function stallLine(value) {
   if (!value || typeof value !== 'object' || ![1, 2].includes(value.level) || typeof value.message !== 'string') return '';
   return `stall: ${scalar(value.message).slice(0, 400)}`;
 }
+/** What applyThenVerifyFormat rewrote before the diff was applied; the retained diff is the formatted one from then on. */
+function applyFormatLine(value) {
+  const record = publicApplyFormat(value);
+  if (!record || !record.changedCount) return '';
+  const shown = record.changed.slice(0, 10).map(scalar).join(', ');
+  return `apply format: \`${scalar(record.command).slice(0, 300)}\` rewrote ${record.changedCount} job file${record.changedCount === 1 ? '' : 's'} before applying (${shown}${record.changedCount > 10 ? ', ...' : ''}); the retained diff and its revert patch are the formatted result`;
+}
 /**
  * One line per applyThenVerify state, then the command's output tail nested like
  * any verifier output. A pass is the primary's own check run by the server after
@@ -775,7 +813,12 @@ function applyVerifyLines(record, lean) {
             : ''
         }.${record.toleranceRejected === 'unparseable-output' ? testOutputAdvice(record.toleranceSuggestion, 'tolerance') : ''}`
       : '';
-  return `applyThenVerify ${outcome}${exit || seconds ? ` (${[exit, seconds, ran].filter(Boolean).join(', ')})` : ''}: ${command} — the diff was REVERTED; the primary's job-owned paths are verified identical to before${record.primaryRestoredExactly === false ? ' (other primary files changed during verification and were left alone)' : ''}. Fix the cause and call offload_apply again${tolerance}${gitFixtureHint}${scratchHint}${tail(lean ? 20 : 40)}`;
+  // A formatter's check mode is fixed by formatting, which the same call can do first.
+  const formatHint =
+    record.outcome === 'FAILED' && looksLikeFormatterCheck(record.outputTail)
+      ? " The output is a formatter's check mode: call offload_apply again with applyThenVerifyFormat set to that formatter's write command on the job's files, so the result is formatted before it is applied and checked."
+      : '';
+  return `applyThenVerify ${outcome}${exit || seconds ? ` (${[exit, seconds, ran].filter(Boolean).join(', ')})` : ''}: ${command} — the diff was REVERTED; the primary's job-owned paths are verified identical to before${record.primaryRestoredExactly === false ? ' (other primary files changed during verification and were left alone)' : ''}. Fix the cause and call offload_apply again${tolerance}${gitFixtureHint}${scratchHint}${formatHint}${tail(lean ? 20 : 40)}`;
 }
 const BASELINE_HINTS = {
   'unparseable-output': 'Use a runner with node:test/TAP/jest/pytest/go/cargo output so failing tests can be named.',
@@ -871,6 +914,15 @@ function budgetStopLine(value) {
     default:
       return `budget stop: ${used}, ${spent}.`;
   }
+}
+/** A BUDGET stop before the first edit: what a continuation keeps, and what its next request needs. */
+function noEditBudgetLine(job) {
+  const reserves = job.budgetStop?.cap === 'reservation' ? job.budgetReservation?.requiredUsd : undefined;
+  const need =
+    Number.isFinite(reserves) && reserves > 0 && reserves < 10_000
+      ? ` The next request alone reserves about $${money(reserves)}, so raise by several times that.`
+      : '';
+  return `no edits yet: the worker stopped before its first edit. offload_continue with ${job.budgetStop?.cap === 'turns' ? 'extraTurns' : 'extraUsd'} keeps what it read in the conversation (a fresh job pays for those reads again), and tells it to start editing.${need} If the reads were too large for the cap, start a fresh job with :START-END ranges instead.`;
 }
 /** Shown only when the server flagged the cap (it is below its own recommendation). */
 function budgetSizingLine(value) {

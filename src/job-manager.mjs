@@ -72,10 +72,12 @@ import {
 import {
   APPLY_VERIFY_PHASES,
   APPLY_VERIFY_RECORD_COMMAND,
+  MAX_APPLY_FORMAT_FILES,
   MAX_APPLY_VERIFY_COMMAND,
   applyVerifyTail,
   classifyApplyVerifyRun,
   normalizeApplyVerify,
+  publicApplyFormat,
   publicApplyVerify,
   tolerateFailures,
   customParsedRun,
@@ -101,7 +103,10 @@ import {
   noEditSteerTurn,
   safeBudgetSizing,
   splitRelevantPath,
+  readCostWarning,
+  writeRetentionChars,
 } from './budget-sizing.mjs';
+import { resolveModel } from './pricing.mjs';
 import { RoundClock, assessStall, mergeRound, sanitizeActivity, sanitizeTiming } from './timing.mjs';
 import {
   DEFAULT_EXPECTED_MS_PER_KIB,
@@ -191,6 +196,7 @@ const ROUND_SCOPED_VERIFIER_STATE = Object.freeze({
   verifyEnvironment: undefined,
   repairSkipped: undefined,
   applyVerify: undefined,
+  applyFormat: undefined,
   reviewPacketEvidence: undefined,
   reviewPacketCheck: undefined,
 });
@@ -259,6 +265,9 @@ const costOf = (job) => {
 const sumCost = (jobs) => Number(jobs.reduce((total, job) => total + (costOf(job) ?? 0), 0).toFixed(6));
 const CONTINUE_DEFECT =
   'Your previous pass stopped at its turn, cost, or time cap before you finished; that is not a verdict on your approach. Your partial work is already in the workspace (inspect it with git status / git diff or by reading the files). Do not restart, redo, or discard it. Complete the remaining acceptance criteria, then finish.';
+// A BUDGET stop before the first edit: the reads are the work so far, and they are in the conversation.
+const CONTINUE_NO_EDIT_DEFECT =
+  'Your previous pass stopped at its cost or turn cap before you changed any file; that is not a verdict on your approach, and the cap has been raised. What you read is still in this conversation: do not read those files again, except a part whose result was elided and that you need now. Start editing in this response, beginning with the first acceptance criterion, then finish.';
 const MAX_RESULT_TURNS = 1000,
   MAX_RESULT_COST = 10_000,
   MAX_USAGE = 1_000_000_000,
@@ -1857,6 +1866,8 @@ export class JobManager {
       throw new Error('stored job has invalid baseline workspace metadata');
     if (job.applyVerifyScratchPath !== undefined && (typeof job.applyVerifyScratchPath !== 'string' || !job.applyVerifyScratchPath))
       throw new Error('stored job has invalid applyThenVerify scratch metadata');
+    if (job.applyFormat !== undefined && !publicApplyFormat(job.applyFormat))
+      throw new Error('stored job has invalid applyThenVerifyFormat metadata');
     if (job.runtimePreflight !== undefined && !validRuntimePreflight(job.runtimePreflight))
       throw new Error('stored job has invalid runtime preflight metadata');
     if (job.workspaceRetained !== undefined && typeof job.workspaceRetained !== 'boolean')
@@ -2275,9 +2286,36 @@ export class JobManager {
     });
     if (!recommendation) resolved.warnings.push('turn sizing unavailable; the unscaled turn cap was used');
     let readChars, retentionChars;
-    if (input.mode === 'report' && files) {
+    if (files) {
       readChars = estimateReadChars(files);
-      retentionChars = reportRetentionChars(readChars);
+      // A write worker keeps its declared reads too, within a lower ceiling.
+      retentionChars = input.mode === 'report' ? reportRetentionChars(readChars) : writeRetentionChars(readChars);
+      let rates;
+      try {
+        const route = executionRoutes(input.executionProfile)[routeStage];
+        rates = input.pricingSnapshot && route?.model ? resolveModel(input.pricingSnapshot, route.model)?.usd_per_1m : undefined;
+      } catch {
+        rates = undefined;
+      }
+      const worst = (kind) => {
+        const values = Object.values(rates?.[kind] || {}).map(Number);
+        return values.length && values.every(Number.isFinite) ? Math.max(...values) : undefined;
+      };
+      const readCost = readCostWarning({
+        readChars,
+        retentionChars,
+        readTurns: recommendation?.readTurns,
+        turns: Math.min(
+          resolved.maxTurns,
+          Math.max(1, Math.ceil((recommendation?.recommendedTurns ?? 0) * (resolved.turnMultiplier ?? 1))),
+        ),
+        rates: { miss: worst('input_cache_miss'), hit: worst('input_cache_hit'), write: worst('input_cache_write') },
+        maxUsd: input.budget?.maxUsd,
+      });
+      // First, so the bounded echo of warnings never drops it.
+      if (readCost) resolved.warnings.unshift(readCost);
+    }
+    if (input.mode === 'report' && files) {
       if (readChars + REPORT_RETENTION_HEADROOM > REPORT_RETENTION_MAX)
         resolved.warnings.push(
           `declared reads (~${readChars} chars) exceed what a report worker can keep in context (${REPORT_RETENTION_MAX} chars); split the report package or narrow :START-END ranges`,
@@ -4205,6 +4243,7 @@ export class JobManager {
       ...(safeRepairSkipped(job.repairSkipped) ? { repairSkipped: safeRepairSkipped(job.repairSkipped) } : {}),
       ...(job.appliedUnverified ? { appliedUnverified: true } : {}),
       ...(publicApplyVerify(job.applyVerify) ? { applyThenVerify: publicApplyVerify(job.applyVerify) } : {}),
+      ...(job.mode !== 'report' && publicApplyFormat(job.applyFormat) ? { applyFormat: publicApplyFormat(job.applyFormat) } : {}),
       // Cleanup status is operationally significant once a job reaches a
       // terminal result. Expose only the bounded persisted diagnosis, never
       // the private workspace path, so remote CLI/MCP callers can distinguish
@@ -4688,16 +4727,23 @@ export class JobManager {
       throw new Error('note must be a non-empty string up to 3600 characters');
     // A queued, never-sent capped recovery resumes with its exact request
     // (Core appends no task to it), so the note cannot reach the worker.
-    let queuedRecovery = false;
+    let queuedRecovery = false,
+      noEdits = false;
     try {
-      queuedRecovery = queuedRecoveryResumable(this.validatePersisted(await this.store.get(id)));
+      const current = this.validatePersisted(await this.store.get(id));
+      queuedRecovery = queuedRecoveryResumable(current);
+      noEdits = current.status === 'BUDGET' && !(Array.isArray(current.files) && current.files.length);
     } catch {
       // repair() below reports the real problem with the record.
     }
-    const result = await this.repair(id, [CONTINUE_DEFECT, ...(note ? [`Primary's note: ${note}`] : [])], {
-      launch,
-      continuation: { extraTurns, extraUsd },
-    });
+    const result = await this.repair(
+      id,
+      [noEdits ? CONTINUE_NO_EDIT_DEFECT : CONTINUE_DEFECT, ...(note ? [`Primary's note: ${note}`] : [])],
+      {
+        launch,
+        continuation: { extraTurns, extraUsd },
+      },
+    );
     return queuedRecovery
       ? {
           ...result,
@@ -4903,6 +4949,7 @@ export class JobManager {
       applyThenVerifyIn,
       applyThenVerifyTolerate,
       applyThenVerifyTestOutput,
+      applyThenVerifyFormat,
       unsafePolicyOnlyVerifier,
       signal,
     } = {},
@@ -4913,6 +4960,7 @@ export class JobManager {
       applyThenVerifyTimeoutSec,
       applyThenVerifyIn,
       applyThenVerifyTolerate,
+      applyThenVerifyFormat,
       unsafePolicyOnlyVerifier,
     });
     // The repository's custom test-output templates, read by Core before any diff was applied.
@@ -4962,6 +5010,8 @@ export class JobManager {
     if (typeof this.runner?.verify !== 'function') throw new Error('applyThenVerify is unavailable: this manager has no command runner');
     if (plan.location === 'scratch' && !this.isolated)
       throw new Error('applyThenVerifyIn "scratch" needs isolated private worktrees, which this manager does not have');
+    if (plan.format && !this.isolated)
+      throw new Error('applyThenVerifyFormat needs isolated private worktrees, which this manager does not have');
     if (plan.policyOnly) return;
     const status = typeof this.runner.sandboxStatus === 'function' ? this.runner.sandboxStatus() : undefined;
     const available = status ? status.available === true : this.runner.sandboxAvailable?.();
@@ -5076,7 +5126,7 @@ export class JobManager {
     if (!this.isolated || !job.workspacePath || typeof integrateRecorded !== 'function')
       throw new Error('late integration is unavailable for this job (it did not run in an isolated worktree)');
     if (!validGitObjectId(job.before) || !validGitObjectId(job.workspaceAfter)) throw new Error('job has no recorded result to apply');
-    const paths = job.revertFiles;
+    let paths = job.revertFiles;
     if (Array.isArray(paths) && !paths.length) throw new Error('job has no in-scope changes to apply');
     const pathsProblem = revertPathsProblem(paths);
     if (pathsProblem) throw new Error(`this job cannot be applied: ${pathsProblem}`);
@@ -5094,7 +5144,7 @@ export class JobManager {
       throw new Error('job patch is stale; primary branch or HEAD changed since the job started');
     if (primaryIndexChanged(job.repoPath, job.primaryIndexBefore, paths))
       throw new Error('job patch is stale; primary index changed on a job-owned file');
-    const target = { repoPath: job.repoPath, baselineTree: job.before, afterTree: job.workspaceAfter, paths };
+    let target = { repoPath: job.repoPath, baselineTree: job.before, afterTree: job.workspaceAfter, paths };
     const mapConflict = (error) => {
       if (error?.code === 'E_WORKTREE_CONFLICT')
         return new Error(
@@ -5125,6 +5175,8 @@ export class JobManager {
                 command: plan.command,
                 timeoutSec: plan.timeoutSec,
                 sandbox: plan.policyOnly ? 'policy-only-authorized' : 'required',
+                // Named only: the formatter runs on a real apply, never on a dry run.
+                ...(plan.format ? { format: this.#recordedCommand(plan.format) } : {}),
               },
             }
           : {}),
@@ -5166,6 +5218,25 @@ export class JobManager {
       }
     }
     try {
+      // Format then check: the formatter rewrites the job's result in a private
+      // copy before anything touches the primary, and the retained diff becomes
+      // the formatted one, so the apply, the read-only check and any revert all
+      // work on the same recorded trees.
+      let format;
+      if (plan?.format) {
+        const formatted = await this.#formatRetainedDiff(job, { plan, paths, signal: controller.signal });
+        format = formatted.format;
+        if (formatted.job) {
+          job = formatted.job;
+          paths = job.revertFiles;
+          target = { repoPath: job.repoPath, baselineTree: job.before, afterTree: job.workspaceAfter, paths };
+          try {
+            integrateRecorded({ ...target, dryRun: true });
+          } catch (error) {
+            throw mapConflict(error);
+          }
+        }
+      }
       const record = plan
         ? {
             phase: 'applying',
@@ -5254,7 +5325,16 @@ export class JobManager {
         } catch (error) {
           throw await this.#abandonApplyVerify(id, error);
         }
-        return await this.#runApplyVerify(job, { plan, paths, evidence, record: verifying, reconciliation, integrated, controller });
+        const outcome = await this.#runApplyVerify(job, {
+          plan,
+          paths,
+          evidence,
+          record: verifying,
+          reconciliation,
+          integrated,
+          controller,
+        });
+        return format ? { ...outcome, format } : outcome;
       }
       const appliedAt = this.now().toISOString();
       const done = await this.store.update(id, {
@@ -5521,6 +5601,125 @@ export class JobManager {
     }
   }
   /**
+   * applyThenVerifyFormat: run the caller's formatter on the job's recorded
+   * result in a private worktree (writable, sandboxed, no network), before
+   * anything is applied. The formatter may only rewrite files this job changed;
+   * a failure, a timeout, a cancel or any other changed path refuses the apply
+   * with the retained diff untouched. When it rewrote something, the retained
+   * diff is recaptured from the formatted tree (patch.diff, revert.diff and the
+   * recorded snapshots together), exactly as a worker result is captured, so
+   * the read-only check that follows judges what actually lands and a revert
+   * is still exact. The formatted diff is kept when that check fails.
+   */
+  async #formatRetainedDiff(job, { plan, paths, signal }) {
+    const refused = (why, tail = '') =>
+      new Error(
+        `applyThenVerifyFormat ${why}; nothing was applied and the retained diff is unchanged${tail ? `. Output tail:\n${tail}` : ''}`,
+      );
+    const command = this.#recordedCommand(plan.format);
+    const startedMs = Date.now();
+    const workspace = await this.config.isolation.create({
+      repoPath: job.repoPath,
+      baselineTree: job.before,
+      seedTree: job.workspaceAfter,
+    });
+    if (!workspace?.path || typeof workspace.path !== 'string') throw refused('could not create a private copy of the job result');
+    try {
+      // Recorded before anything runs in it, so a crash leaves a path the job's cleanup can find.
+      await this.store.update(job.id, { applyVerifyScratchPath: workspace.path });
+      const cwd = workspace.path;
+      let run, thrown;
+      try {
+        run = await this.runner.verify(plan.format, {
+          cwd,
+          gitDir: await this.#gitDir(cwd),
+          signal,
+          allowNetwork: false,
+          denyRead: job.denyRead || [],
+          // A disposable copy: only the job-changed files are read back from it.
+          writablePaths: [join(cwd, '**')],
+          readablePaths: [dirname(cwd), ...isolatedDependencyReadPaths(cwd, job.repoPath)],
+          ...interpreterPathsOption(job),
+          ...developerDirOption(job),
+          allowGitPointerMetadata: true,
+          allowRootMetadata: true,
+          requireSandbox: true,
+          timeoutMs: plan.timeoutSec * 1000,
+        });
+      } catch (error) {
+        thrown = error;
+      }
+      const classified = classifyApplyVerifyRun(thrown !== undefined ? { thrown } : (run ?? null), {
+        requireSandbox: true,
+        aborted: signal?.aborted === true,
+      });
+      if (classified.outcome !== 'PASSED') {
+        const how =
+          classified.outcome === 'CANCELLED'
+            ? 'was cancelled'
+            : classified.outcome === 'TIMED_OUT'
+              ? `timed out after ${plan.timeoutSec}s`
+              : classified.outcome === 'NOT_RUN'
+                ? `did not run (${classified.error || 'unknown'})`
+                : `failed (exit ${classified.exitCode ?? 'unknown'})`;
+        throw refused(how, this.#storedText(applyVerifyTail(run?.result)).slice(-2_000));
+      }
+      const formattedTree = workspace.snapshot({ pin: false });
+      const delta = diffTreeFiles(job.repoPath, job.workspaceAfter, formattedTree);
+      const durationMs = classified.durationMs ?? Date.now() - startedMs;
+      if (!delta.length) {
+        await this.store.event(job.id, { type: 'apply-format', changed: 0 }).catch(() => {});
+        return { format: { command, changed: [], durationMs } };
+      }
+      const jobFiles = new Set(paths);
+      const outside = delta.filter((file) => !jobFiles.has(file.path) || file.status !== 'M');
+      if (outside.length)
+        throw refused(
+          `may only rewrite files this job changed, and it changed, added or removed ${outside.length} other path${outside.length === 1 ? '' : 's'} (${outside
+            .slice(0, 10)
+            .map((file) => file.path)
+            .join(', ')}${outside.length > 10 ? ', ...' : ''}). Name the job's files in the command instead of formatting the whole tree`,
+        );
+      const change = workspace.changes(formattedTree);
+      // Only job-changed files moved, so the scope audit of the worker's result still holds for every other path.
+      const ownedBefore = new Set((job.files || []).map((file) => file.path));
+      const stillChanged = new Set(change.files.map((file) => file.path));
+      const revertPaths = paths.filter((path) => stillChanged.has(path));
+      if (!revertPaths.length) throw refused('left none of the job changes in place');
+      const revertPatch = await this.snapshots.diff(job.repoPath, job.before, formattedTree, { paths: revertPaths, literalPaths: true });
+      const changed = delta.map((file) => file.path).sort();
+      let updated = await this.#captureIsolatedWorkspace(job, formattedTree, {
+        allPatch: change.patch,
+        revertPatch,
+        owned: change.files.filter((file) => ownedBefore.has(file.path)),
+        all: change.files,
+        violations: [],
+        revertPaths,
+        discardedEphemeralOutputs: job.discardedEphemeralOutputs || [],
+        verifierMutations: [],
+      });
+      updated = this.validatePersisted(
+        await this.store.update(job.id, {
+          applyFormat: { command, changed: changed.slice(0, MAX_APPLY_FORMAT_FILES), at: this.now().toISOString(), durationMs },
+        }),
+      );
+      await this.store.writeArtifact(job.id, 'report.md', this.report(updated));
+      await this.store.event(job.id, { type: 'apply-format', changed: changed.length }).catch(() => {});
+      return {
+        job: updated,
+        format: { command, changed: changed.slice(0, 50), ...(changed.length > 50 ? { changedCount: changed.length } : {}), durationMs },
+      };
+    } finally {
+      let removed = false;
+      try {
+        if (typeof workspace.cleanup === 'function') removed = workspaceCleanupSucceeded(await workspace.cleanup());
+      } catch {
+        // The persisted path stays so the job's own cleanup retries it.
+      }
+      if (removed) await this.store.update(job.id, { applyVerifyScratchPath: undefined }).catch(() => {});
+    }
+  }
+  /**
    * applyThenVerifyIn "scratch": the command runs in a disposable private
    * worktree of the just-applied primary tree (tracked and untracked
    * non-ignored files, the primary node_modules linked read-only), writable
@@ -5714,8 +5913,10 @@ export class JobManager {
     if (continuation) {
       // Continuation exists so a worker that ran out of turns/cost/time keeps
       // its work. A verifier failure is a different problem with a different
-      // tool (offload_repair names the defects), and a job with nothing in
-      // scope has nothing worth keeping. A FAILED round is resumable only for
+      // tool (offload_repair names the defects), and a FAILED or TIMEOUT job
+      // with nothing in scope has nothing worth keeping. A BUDGET stop before
+      // the first edit does: what the worker read is in its conversation, and
+      // a fresh job would pay for those reads again. A FAILED round is resumable only for
       // the worker-side causes the loop names (default-deny, see failure.mjs):
       // specific transcript corruption is also recoverable; every other
       // provider, protocol, scope or integrity failure stays default-deny.
@@ -5727,7 +5928,7 @@ export class JobManager {
         throw new Error(
           `only a job that stopped on BUDGET or TIMEOUT, or that FAILED on transcript corruption or in a continuable worker-side way (${FAILURE_KINDS.join(', ')}), can be continued (this one is ${job.status}); use offload_repair for defects`,
         );
-      if ((!Array.isArray(job.files) || !job.files.length) && !retryableTranscriptFailure(job))
+      if ((!Array.isArray(job.files) || !job.files.length) && job.status !== 'BUDGET' && !retryableTranscriptFailure(job))
         throw new Error('job has no in-scope changes to continue from; start a fresh job');
       // A cap stop can happen below the nominal cap (a request reservation the
       // remaining budget cannot cover), so "not yet exhausted" is not proof
@@ -5816,6 +6017,15 @@ export class JobManager {
         continuation
           ? 'cumulative job budget still exhausted after the requested increase; pass extraTurns and/or extraUsd for the cap that stopped the job'
           : 'cumulative job budget exhausted',
+      );
+    // The stop recorded what the cheapest projection of the next request
+    // reserves. A raise below it would spend one of the job's rounds on the
+    // same stop, without a provider call.
+    const reserves =
+      continuation && job.status === 'BUDGET' && job.budgetStop?.cap === 'reservation' ? job.budgetReservation?.requiredUsd : undefined;
+    if (Number.isFinite(reserves) && reserves > 0 && budget?.maxUsd != null && budget.maxUsd - (job.costUsd || 0) < reserves)
+      throw new Error(
+        `the raised budget leaves $${Math.max(0, budget.maxUsd - (job.costUsd || 0)).toFixed(2)}, below the $${reserves.toFixed(2)} the next request of this conversation reserves; pass extraUsd of at least ${(Math.ceil((reserves - (job.budget?.maxUsd ?? 0) + (job.costUsd || 0)) * 100) / 100).toFixed(2)} (several times that to get work done)`,
       );
     // A worker-side FAILED continuation tells the worker what actually went
     // wrong (the loop guard's failing call); the primary's note is kept.

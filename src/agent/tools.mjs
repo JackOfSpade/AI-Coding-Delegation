@@ -187,7 +187,7 @@ export const TOOL_DEFINITIONS = Object.freeze([
   ),
   schema(
     'edit_file',
-    'Replace an exact previously-read string in one owned file.',
+    'Replace an exact string in one owned file you have read. After your own edit_file or write_file the file stays editable without another read, and several edit_file calls may share one response (they apply in order); read it again only after a command changed it or old_string is reported not found. Never pad text with long runs of spaces.',
     {
       path: str,
       old_string: { ...str, maxLength: MAX_EDIT_ARG_CAP },
@@ -221,7 +221,7 @@ export const TOOL_DEFINITIONS = Object.freeze([
   ),
   schema(
     'finish',
-    'Call this ALONE: as the only tool call of its response, after every other needed tool result has returned. Never include it in a parallel batch; pairing it with grep, read_file or any other call rejects the entire response unrun. Finish the job with this mandatory tool call, not completion prose. Once the requested edits or analysis and necessary checks are complete, invoke this tool in your next response; do not end with a Markdown summary or print a tool-call example instead of invoking it. If a check is blocked or unavailable, record that in concerns and list only checks actually run in testsRun; still call finish when your in-scope work is ready. The server runs any configured verifier after this call. Keep summary to 1-2 short sentences, at most 1500 characters. Put details in report. concerns and testsRun are arrays of strings, even for one item. Minimal call: {"summary":"Implemented the requested changes."}.',
+    'Call this ALONE: as the only tool call of its response, after every other needed tool result has returned. Never include it in a parallel batch; pairing it with grep, read_file or any other call rejects the entire response unrun. Finish the job with this mandatory tool call, not completion prose. Once the requested edits or analysis and necessary checks are complete, invoke this tool in your next response; do not end with a Markdown summary or print a tool-call example instead of invoking it. If a check is blocked or unavailable, record that in concerns and list only checks actually run in testsRun; still call finish when your in-scope work is ready. If a tool call failed and you cannot make that change, still call finish and name it in concerns; never answer with an empty response. The server runs any configured verifier after this call. Keep summary to 1-2 short sentences, at most 1500 characters. Put details in report. concerns and testsRun are arrays of strings, even for one item. Minimal call: {"summary":"Implemented the requested changes."}.',
     {
       summary: {
         type: 'string',
@@ -959,17 +959,18 @@ export class LocalTools {
     return result(discoveryTruncated);
   }
   async edit_file({ path: file, old_string, new_string, replace_all = false } = {}) {
-    if (
-      typeof old_string !== 'string' ||
-      typeof new_string !== 'string' ||
-      old_string.length > MAX_EDIT_ARG_CAP ||
-      new_string.length > MAX_EDIT_ARG_CAP ||
-      typeof replace_all !== 'boolean'
-    )
+    if (typeof old_string !== 'string' || typeof new_string !== 'string' || typeof replace_all !== 'boolean')
       throw new Error('edit arguments are invalid');
+    // Its own message: "invalid" sent a worker hunting for a type error when
+    // its new_string was a table row padded with 100,000 spaces.
+    if (old_string.length > MAX_EDIT_ARG_CAP || new_string.length > MAX_EDIT_ARG_CAP)
+      throw new Error(`edit arguments are too large (over ${MAX_EDIT_ARG_CAP} characters)`);
     const canonical = this.#writable(file);
     await this.#rejectIgnoredUntracked(canonical);
-    const seen = this.readHashes.get(canonical);
+    // The worker's own last write counts as its read: it produced that exact
+    // text, and the fingerprint check below still refuses the edit when a
+    // command or anything else has changed the file since.
+    const seen = this.readHashes.get(canonical) ?? this.ownWrites.get(canonical);
     if (!seen) throw new Error(`Refusing edit without prior read: ${this.#relative(canonical)}`);
     const { handle, size, mode, identity } = await this.#openText(canonical, file, { writable: true });
     let before;

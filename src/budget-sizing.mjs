@@ -234,6 +234,75 @@ export const reportRetentionChars = (readChars) =>
     ? Math.min(REPORT_RETENTION_MAX, Math.max(REPORT_RETENTION_MIN, readChars + REPORT_RETENTION_HEADROOM))
     : REPORT_RETENTION_FALLBACK;
 
+/** The most tool output a write worker retains: above the report floor, below the report ceiling, because every retained character is also reserved at the full input rate on each request. */
+export const WRITE_RETENTION_MAX = 240_000;
+/**
+ * The chars of tool output a write worker retains for a read set of
+ * `readChars`: the declared reads plus headroom, never below the default
+ * 96,000 and never above WRITE_RETENTION_MAX. Field evidence: a write job with
+ * about 120,000 characters of declared notes kept only 96,000, so it re-read
+ * elided notes for some 40 of its 67 turns. Undefined when the read set is unknown.
+ */
+export const writeRetentionChars = (readChars) =>
+  Number.isSafeInteger(readChars) && readChars >= 0
+    ? Math.min(WRITE_RETENTION_MAX, Math.max(REPORT_RETENTION_MIN, readChars + REPORT_RETENTION_HEADROOM))
+    : undefined;
+/** A write job's stored retentionChars clamped to the write bounds, or undefined when absent or invalid (the context default then applies). */
+export const storedWriteRetention = (retentionChars) =>
+  Number.isSafeInteger(retentionChars) && retentionChars > 0
+    ? Math.min(WRITE_RETENTION_MAX, Math.max(REPORT_RETENTION_MIN, retentionChars))
+    : undefined;
+
+/** Share of maxUsd the declared reads may be estimated to cost before start warns about it. */
+export const READ_COST_WARN_FRACTION = 0.25;
+/** Characters per prompt token assumed by the read-cost estimate (prose and code run 3 to 4). */
+export const READ_CHARS_PER_TOKEN = 3.5;
+/**
+ * What reading the declared files and carrying them in context is likely to
+ * cost: every token is written to the prompt cache once (`write`, or the
+ * uncached `miss` rate without one) and then re-sent at the cached `hit` rate
+ * on later turns, half of the read turns on average and every turn after
+ * them. Only what the worker retains is carried. Reads beyond the retention
+ * (`overflowChars`) cost more than once: they are elided in batches, each
+ * batch rewrites the cached prompt, and the worker reads them a second time
+ * when it needs them. Rates are USD per 1M tokens. Arithmetic only: undefined
+ * when an input is unusable.
+ */
+export function estimateReadCostUsd({ readChars, retentionChars, readTurns = 0, turns = 0, rates } = {}) {
+  const rate = (value) => (Number.isFinite(value) && value >= 0 ? value : undefined);
+  const miss = rate(rates?.miss),
+    hit = rate(rates?.hit);
+  if (!Number.isSafeInteger(readChars) || readChars < 0 || miss === undefined || hit === undefined) return undefined;
+  const tokens = Math.ceil(readChars / READ_CHARS_PER_TOKEN);
+  const retained = Number.isSafeInteger(retentionChars) && retentionChars > 0 ? Math.min(readChars, retentionChars) : readChars;
+  const carried = Math.ceil(retained / READ_CHARS_PER_TOKEN);
+  const reading = Number.isSafeInteger(readTurns) && readTurns > 0 ? readTurns : 0;
+  const carryTurns = reading / 2 + Math.max(0, (Number.isSafeInteger(turns) ? turns : 0) - reading);
+  const overflowChars = readChars - retained;
+  // One elision batch frees about half of what is kept; the second read of the overflow elides as much again.
+  const rewrites = overflowChars > 0 ? 2 * Math.ceil(overflowChars / Math.max(1, retained / 2)) : 0;
+  const written = tokens + Math.ceil(overflowChars / READ_CHARS_PER_TOKEN) + rewrites * carried;
+  const usd = (written * (rate(rates?.write) ?? miss) + carried * hit * carryTurns) / 1_000_000;
+  return { tokens, usd, requestUsd: (tokens * miss) / 1_000_000, overflowChars, ...(overflowChars > 0 ? { retainedChars: retained } : {}) };
+}
+/**
+ * The start warning for declared reads that are large relative to maxUsd, or
+ * undefined. Field evidence: a $5 job declared 493 KB of whole-file reads,
+ * twice what its worker could keep, and spent $4.66 in 34 read-only turns
+ * without an edit; the other 24 jobs of that session stay under the threshold.
+ */
+export function readCostWarning({ readChars, retentionChars, readTurns, turns, rates, maxUsd } = {}) {
+  if (!(Number.isFinite(maxUsd) && maxUsd > 0)) return undefined;
+  const estimate = estimateReadCostUsd({ readChars, retentionChars, readTurns, turns, rates });
+  if (!estimate || estimate.usd < maxUsd * READ_COST_WARN_FRACTION) return undefined;
+  const percent = Math.min(999, Math.round((estimate.usd / maxUsd) * 100));
+  return `declared reads (~${Math.round(readChars / 1000)} KB, about ${Math.round(estimate.tokens / 1000)}k tokens) are large for budget.maxUsd ${maxUsd}: reading them and carrying them in context for the sized ${turns} turns is estimated at $${estimate.usd.toFixed(2)} (${percent}% of maxUsd) before any edit${
+    estimate.overflowChars > 0
+      ? `, and they exceed the ${Math.round(estimate.retainedChars / 1000)} KB a worker keeps in context, so parts are read and billed again`
+      : ''
+  }. Narrow relevantPaths with :START-END ranges, split the package, or raise budget.maxUsd.`;
+}
+
 /**
  * Stat the files a worker will likely read. Paths go through the same
  * PathPolicy authority as the worker's own tools (deny rules, secret names,

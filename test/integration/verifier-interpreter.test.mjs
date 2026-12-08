@@ -739,5 +739,9 @@ test('source guard: the worker run_command closure never names allowGitPointerMe
   assert.doesNotMatch(core, /allowRootMetadata/);
   const manager = await readFile(new URL('../../src/job-manager.mjs', import.meta.url), 'utf8');
   assert.match(manager, /allowGitPointerMetadata: true/);
-  assert.equal((manager.match(/allowRootMetadata: true/g) || []).length, 3, 'the job verifier and both applyThenVerify paths');
+  assert.equal(
+    (manager.match(/allowRootMetadata: true/g) || []).length,
+    4,
+    'the job verifier, both applyThenVerify paths, and the applyThenVerifyFormat copy (a formatter walks up for its config)',
+  );
 });

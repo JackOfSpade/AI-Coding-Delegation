@@ -356,13 +356,17 @@ export function failureContinueDefect(job) {
 // "denied" would let a worker tell the two apart and probe for protected paths.
 // Every entry below fires only after the path passed policy.
 const MESSAGE_HINTS = [
-  [/^Refusing edit without prior read/, 'read_file the file again first; every successful edit or write clears the earlier read'],
+  [/^Refusing edit without prior read/, 'read_file the file first; after that your own edits and writes keep it editable'],
   [/^Refusing overwrite without prior complete read/, 'read_file the existing file first, or use edit_file for a small change'],
   [/^Refusing stale /, 'the file changed since you read it; read_file it again'],
   [/^old_string was not found/, 'old_string is not in the file; read_file it again and copy the exact current text'],
   [/^old_string must match exactly once/, 'old_string matches more than once; add surrounding lines or set replace_all'],
   [/^old_string must not be empty/, 'old_string must not be empty'],
   [/^edit arguments are invalid/, 'edit_file needs string path, old_string and new_string and a boolean replace_all'],
+  [
+    /^edit arguments are too large/,
+    'old_string or new_string is over the size limit for one edit; send a smaller edit, and never pad a table cell or line with a run of spaces',
+  ],
   [
     /^content must be a string up to/,
     'content is too large for one write; write a small first part, then add the rest with write_file append true',

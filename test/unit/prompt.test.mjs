@@ -55,7 +55,12 @@ test('write prompt gives finite remaining-turn guidance without changing report 
   assert.match(prompt, /put source only in write_file.content/);
   assert.match(prompt, /complete final file content with write_file/);
   assert.match(prompt, /write one complete file per tool-call response, then continue with the next file/);
-  assert.match(prompt, /edit_file requires a fresh read of that file, including after write_file/);
+  assert.match(
+    prompt,
+    /edit_file needs one read of the file first; after your own edit_file or write_file you may edit it again without re-reading/,
+  );
+  assert.match(prompt, /independent edits belong in one response as several edit_file calls \(they apply in order\)/);
+  assert.doesNotMatch(prompt, /requires a fresh read/);
   assert.match(prompt, /configured verifier and the mandatory single finish call/);
 
   const report = await buildSystemPrompt({ mode: 'report', remainingTurns: 3 });

@@ -1,6 +1,6 @@
 {
   "name": "offload",
-  "version": "0.1.0+codex.21fe5ce7a7ff2ffe",
+  "version": "0.1.0+codex.019ecbc42a748b3b",
   "description": "Runs only after an explicit /offload_economy or /offload_premium slash-command invocation; ordinary prose does not invoke it.",
   "author": {
     "name": "Offload"

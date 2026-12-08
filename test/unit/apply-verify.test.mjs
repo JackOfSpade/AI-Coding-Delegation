@@ -4,7 +4,9 @@ import {
   applyVerifyTail,
   classifyApplyVerifyRun,
   customParsedRun,
+  looksLikeFormatterCheck,
   normalizeApplyVerify,
+  publicApplyFormat,
   suggestTestOutput,
   parseCustomTestOutput,
   publicApplyVerify,
@@ -23,6 +25,100 @@ test('normalizeApplyVerify returns null without a command and rejects dependent 
   );
   assert.throws(() => normalizeApplyVerify({ unsafePolicyOnlyVerifier: true }), /require applyThenVerify/);
   assert.throws(() => normalizeApplyVerify({ unsafePolicyOnlyVerifier: false }), /require applyThenVerify/);
+});
+
+test('normalizeApplyVerify accepts a format command only beside a check command and never without the sandbox', () => {
+  assert.throws(
+    () => normalizeApplyVerify({ applyThenVerifyFormat: 'npx prettier --write a.md' }),
+    /applyThenVerifyFormat requires applyThenVerify/,
+  );
+  const plan = normalizeApplyVerify({
+    applyThenVerify: 'npx prettier --check a.md',
+    applyThenVerifyFormat: '  npx prettier --write a.md \n',
+  });
+  assert.deepEqual(plan, {
+    command: 'npx prettier --check a.md',
+    timeoutSec: 300,
+    policyOnly: false,
+    location: 'primary',
+    format: 'npx prettier --write a.md',
+  });
+  assert.equal(normalizeApplyVerify({ applyThenVerify: 'npm test' }).format, undefined, 'absent unless asked for');
+  // Formatting happens before the apply, so it combines with a scratch check and a tolerance list.
+  const scratch = normalizeApplyVerify({
+    applyThenVerify: 'npm test',
+    applyThenVerifyIn: 'scratch',
+    applyThenVerifyTolerate: ['hard-coded /tmp'],
+    applyThenVerifyFormat: 'black src',
+  });
+  assert.deepEqual([scratch.location, scratch.tolerate, scratch.format], ['scratch', ['hard-coded /tmp'], 'black src']);
+  for (const bad of ['', '   ', 7, null, ['x'], 'a\0b', 'a\rb', 'x'.repeat(8_193)])
+    assert.throws(
+      () => normalizeApplyVerify({ applyThenVerify: 'npm test', applyThenVerifyFormat: bad }),
+      /applyThenVerifyFormat must be a non-empty string of at most 8192 characters/,
+      JSON.stringify(bad)?.slice(0, 20),
+    );
+  assert.throws(
+    () => normalizeApplyVerify({ applyThenVerify: 'npm test', applyThenVerifyFormat: 'black src', unsafePolicyOnlyVerifier: true }),
+    /applyThenVerifyFormat runs only under the macOS sandbox; it cannot be combined with unsafePolicyOnlyVerifier/,
+  );
+  assert.equal(
+    normalizeApplyVerify({ applyThenVerify: 'npm test', applyThenVerifyFormat: 'black src', unsafePolicyOnlyVerifier: false }).format,
+    'black src',
+  );
+});
+
+test('looksLikeFormatterCheck recognises check-mode output of common formatters and nothing else', () => {
+  for (const output of [
+    'Checking formatting...\n[warn] docs/CLASSROOM.md\n[warn] Code style issues found in the above file. Run Prettier with --write to fix.\n',
+    '[warn] Code style issues found in 3 files. Run Prettier with --write to fix.',
+    'would reformat src/app.py\n\nOh no!\n1 file would be reformatted, 4 files would be left unchanged.',
+    'Would reformat: src/app.py\n1 file would be reformatted',
+    'Diff in /repo/src/main.rs at line 12:\n-fn  main() {}',
+  ])
+    assert.equal(looksLikeFormatterCheck(output), true, output.slice(0, 40));
+  for (const output of [
+    '',
+    undefined,
+    7,
+    'AssertionError: expected 1 to equal 2',
+    'not ok 3 - formats the date',
+    'All matched files use Prettier code style!',
+  ])
+    assert.equal(looksLikeFormatterCheck(output), false, String(output).slice(0, 40));
+});
+
+test('publicApplyFormat keeps a bounded command and file list and drops a malformed record', () => {
+  const record = {
+    command: 'npx prettier --write a.md',
+    changed: ['a.md', 7, 'b.md'],
+    at: '2026-12-08T21:57:44.421Z',
+    durationMs: 812.6,
+    extra: 'x',
+  };
+  assert.deepEqual(publicApplyFormat(record), {
+    command: 'npx prettier --write a.md',
+    changed: ['a.md', 'b.md'],
+    changedCount: 3,
+    at: '2026-12-08T21:57:44.421Z',
+    durationMs: 813,
+  });
+  const many = publicApplyFormat({ command: 'fmt', changed: Array.from({ length: 80 }, (_, index) => `f${index}.js`) });
+  assert.equal(many.changed.length, 50);
+  assert.equal(many.changedCount, 80);
+  assert.equal(publicApplyFormat({ command: `fmt ${'x'.repeat(2_000)}`, changed: [] }).command.length, 500);
+  for (const bad of [
+    undefined,
+    null,
+    'fmt',
+    [],
+    {},
+    { command: '', changed: [] },
+    { command: 'fmt' },
+    { command: 7, changed: [] },
+    { command: 'fmt', changed: 'a' },
+  ])
+    assert.equal(publicApplyFormat(bad), undefined, JSON.stringify(bad));
 });
 
 test('normalizeApplyVerify trims the command, defaults the timeout to 300s, and keeps the sandbox rule explicit', () => {

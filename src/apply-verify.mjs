@@ -31,16 +31,19 @@ const APPLY_VERIFY_LOCATIONS = new Set(['primary', 'scratch']);
  * Validate the apply-time options together. Returns `null` when no command was
  * requested (after proving the dependent options are absent too), otherwise
  * `{ command, timeoutSec, policyOnly, location }`, plus `tolerate` when the
- * caller named known environment-only failures to accept.
+ * caller named known environment-only failures to accept and `format` when a
+ * formatter runs on the job's result before it is applied.
  */
 export function normalizeApplyVerify({
   applyThenVerify,
   applyThenVerifyTimeoutSec,
   applyThenVerifyIn,
   applyThenVerifyTolerate,
+  applyThenVerifyFormat,
   unsafePolicyOnlyVerifier,
 } = {}) {
   if (applyThenVerify === undefined) {
+    if (applyThenVerifyFormat !== undefined) throw new Error('applyThenVerifyFormat requires applyThenVerify');
     if (applyThenVerifyTimeoutSec !== undefined || unsafePolicyOnlyVerifier !== undefined)
       throw new Error('applyThenVerifyTimeoutSec and unsafePolicyOnlyVerifier require applyThenVerify');
     if (applyThenVerifyIn !== undefined) throw new Error('applyThenVerifyIn requires applyThenVerify');
@@ -70,6 +73,20 @@ export function normalizeApplyVerify({
   // Policy-only means no OS sandbox at all: a writable scratch copy would add nothing to that consent.
   if (applyThenVerifyIn === 'scratch' && unsafePolicyOnlyVerifier === true)
     throw new Error('applyThenVerifyIn "scratch" runs only under the macOS sandbox; it cannot be combined with unsafePolicyOnlyVerifier');
+  if (applyThenVerifyFormat !== undefined) {
+    if (
+      typeof applyThenVerifyFormat !== 'string' ||
+      applyThenVerifyFormat.length > MAX_APPLY_VERIFY_COMMAND ||
+      !applyThenVerifyFormat.trim() ||
+      /[\0\r]/.test(applyThenVerifyFormat)
+    )
+      throw new Error(
+        `applyThenVerifyFormat must be a non-empty string of at most ${MAX_APPLY_VERIFY_COMMAND} characters without NUL or carriage returns`,
+      );
+    // The formatter rewrites files, so it only ever runs confined to a private copy.
+    if (unsafePolicyOnlyVerifier === true)
+      throw new Error('applyThenVerifyFormat runs only under the macOS sandbox; it cannot be combined with unsafePolicyOnlyVerifier');
+  }
   const tolerate = normalizeTolerateList(applyThenVerifyTolerate);
   return {
     command: applyThenVerify.trim(),
@@ -77,8 +94,26 @@ export function normalizeApplyVerify({
     policyOnly: unsafePolicyOnlyVerifier === true,
     location: applyThenVerifyIn ?? 'primary',
     ...(tolerate ? { tolerate } : {}),
+    ...(applyThenVerifyFormat !== undefined ? { format: applyThenVerifyFormat.trim() } : {}),
   };
 }
+
+export const MAX_APPLY_FORMAT_FILES = 2_000;
+/**
+ * The output of a formatter's check mode, which says "these files are not
+ * formatted" and nothing about behaviour: Prettier, Black, Ruff, gofmt and
+ * rustfmt. Used only to point at applyThenVerifyFormat; never to pass a run.
+ */
+const FORMATTER_CHECK_OUTPUT = [
+  /Code style issues found in (?:the above file|\d+ files?)/,
+  /\bRun Prettier with --write to fix\b/,
+  /^would reformat /m,
+  /\b\d+ files? would be reformatted\b/,
+  /^Would reformat: /m,
+  /^Diff in .+ at line \d+:$/m,
+];
+export const looksLikeFormatterCheck = (text) =>
+  typeof text === 'string' && text.length > 0 && FORMATTER_CHECK_OUTPUT.some((pattern) => pattern.test(text));
 
 /**
  * Validate the caller's known environment-only failures: 1-50 exact test
@@ -437,6 +472,23 @@ const names = (value) =>
         .slice(0, 20)
         .map((name) => text(name, 200))
     : undefined;
+
+/**
+ * The bounded public form of a job's applyThenVerifyFormat record: the command
+ * and the job-owned files it rewrote, or undefined when malformed.
+ */
+export function publicApplyFormat(record) {
+  if (!record || typeof record !== 'object' || Array.isArray(record)) return undefined;
+  if (typeof record.command !== 'string' || !record.command || !Array.isArray(record.changed)) return undefined;
+  const changed = record.changed.filter((name) => typeof name === 'string').slice(0, 50);
+  return {
+    command: text(record.command, APPLY_VERIFY_RECORD_COMMAND),
+    changed: changed.map((name) => text(name, 300)),
+    changedCount: record.changed.length,
+    ...(typeof record.at === 'string' ? { at: text(record.at, 40) } : {}),
+    ...(Number.isFinite(record.durationMs) && record.durationMs >= 0 ? { durationMs: Math.round(record.durationMs) } : {}),
+  };
+}
 
 /** A bounded `{ failureLine, summaryLine }` testOutput suggestion, or undefined when malformed. */
 export function cleanTestOutputSuggestion(value) {

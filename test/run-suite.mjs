@@ -276,6 +276,10 @@ export const STRICT_SKIP_ALLOWLIST = Object.freeze(
     ['macOS sandbox lets pytest collect past the .git pointer only with allowGitPointerMetadata', 'requires an available macOS sandbox'],
     ['macOS sandbox lets pytest collect past the .git pointer only with allowGitPointerMetadata', 'requires python3 with pytest'],
     [
+      'real sandbox: a formatter rewrites the private copy, cannot reach outside it, and the read-only check sees the formatted file',
+      'requires an available macOS sandbox',
+    ],
+    [
       'macOS verifier reproduces the host temp spelling so mkdtemp, mktemp and git work under $TMPDIR',
       'requires an available macOS sandbox',
     ],

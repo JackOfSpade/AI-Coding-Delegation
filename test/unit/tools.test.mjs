@@ -948,19 +948,58 @@ test('write_file append keeps a UTF-8 BOM and CRLF line endings byte for byte', 
   const expected = Buffer.concat([original, Buffer.from('three\r\nfour\n')]);
   assert.ok((await readFile(path.join(dir, 'bom.txt'))).equals(expected));
 });
-test('edit_file after write_file is still refused without a read, and succeeds after one', async () => {
+test('edit_file follows the worker’s own write or edit without another read, and still needs a read of a file it never touched', async () => {
   const { dir, tools } = await fixture();
+  await assert.rejects(() => tools.edit_file({ path: 'a.txt', old_string: 'one', new_string: 'ONE' }), {
+    message: 'Refusing edit without prior read: a.txt',
+  });
   await tools.write_file({ path: 'e.txt', content: 'alpha\n' });
   await tools.write_file({ path: 'e.txt', content: 'beta\n', append: true });
-  await assert.rejects(() => tools.edit_file({ path: 'e.txt', old_string: 'alpha', new_string: 'ALPHA' }), {
-    message: 'Refusing edit without prior read: e.txt',
-  });
-  await tools.read_file({ path: 'e.txt' });
+  // Field evidence: a 35-edit job alternated read_file and edit_file for 79 turns against 25 recommended.
   await tools.edit_file({ path: 'e.txt', old_string: 'alpha', new_string: 'ALPHA' });
   assert.equal(await readFile(path.join(dir, 'e.txt'), 'utf8'), 'ALPHA\nbeta\n');
   // An edit is also a worker write, so the next part can append without another read.
   await tools.write_file({ path: 'e.txt', content: 'gamma\n', append: true });
   assert.equal(await readFile(path.join(dir, 'e.txt'), 'utf8'), 'ALPHA\nbeta\ngamma\n');
+});
+test('several edits of one file need one read, and a change from outside still forces a fresh one', async () => {
+  const { dir, tools } = await fixture();
+  await writeFile(path.join(dir, 'm.txt'), 'one\ntwo\nthree\n');
+  await tools.read_file({ path: 'm.txt' });
+  await tools.edit_file({ path: 'm.txt', old_string: 'one', new_string: 'ONE' });
+  await tools.edit_file({ path: 'm.txt', old_string: 'two', new_string: 'TWO' });
+  await tools.edit_file({ path: 'm.txt', old_string: 'three', new_string: 'THREE' });
+  assert.equal(await readFile(path.join(dir, 'm.txt'), 'utf8'), 'ONE\nTWO\nTHREE\n');
+  // A formatter, a command or a person changed the file: the worker's own write no longer describes it.
+  await writeFile(path.join(dir, 'm.txt'), 'ONE\nTWO\nTHREE\nfour\n');
+  await assert.rejects(() => tools.edit_file({ path: 'm.txt', old_string: 'ONE', new_string: 'uno' }), {
+    message: 'Refusing stale edit: m.txt changed since read',
+  });
+  await tools.read_file({ path: 'm.txt' });
+  await tools.edit_file({ path: 'm.txt', old_string: 'ONE', new_string: 'uno' });
+  assert.equal(await readFile(path.join(dir, 'm.txt'), 'utf8'), 'uno\nTWO\nTHREE\nfour\n');
+  // Overwriting a whole file still needs a read of it: an edit is not a complete read.
+  await assert.rejects(() => tools.write_file({ path: 'm.txt', content: 'replaced\n' }), {
+    message: 'Refusing overwrite without prior complete read: m.txt',
+  });
+});
+test('an oversized edit argument is named as too large, not as an invalid type', async () => {
+  const { dir, tools } = await fixture();
+  await tools.read_file({ path: 'a.txt' });
+  // Field evidence: a table row padded with 100,000 spaces was answered with "needs string path, ...".
+  await assert.rejects(() => tools.edit_file({ path: 'a.txt', old_string: 'one', new_string: `| cell ${' '.repeat(64_000)}|` }), {
+    message: 'edit arguments are too large (over 64000 characters)',
+  });
+  await assert.rejects(() => tools.edit_file({ path: 'a.txt', old_string: 'x'.repeat(64_001), new_string: 'y' }), {
+    message: 'edit arguments are too large (over 64000 characters)',
+  });
+  await assert.rejects(() => tools.edit_file({ path: 'a.txt', old_string: 'one', new_string: 7 }), {
+    message: 'edit arguments are invalid',
+  });
+  assert.equal(await readFile(path.join(dir, 'a.txt'), 'utf8'), 'one\r\ntwo\r\n');
+  const edit = TOOL_DEFINITIONS.find((t) => t.function.name === 'edit_file').function;
+  assert.match(edit.description, /stays editable without another read/);
+  assert.match(edit.description, /several edit_file calls may share one response/);
 });
 test('write_file schema advertises boolean append and the per-call size guidance', () => {
   const fn = TOOL_DEFINITIONS.find((t) => t.function.name === 'write_file').function;

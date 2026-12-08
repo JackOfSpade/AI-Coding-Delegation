@@ -87,6 +87,9 @@ export const RUNTIME_CAPABILITIES = Object.freeze({
   pluginVersionRefresh: true,
   queuedRecoveryContinue: true,
   assertionRepairFromVerify: true,
+  applyThenVerifyFormat: true,
+  noEditBudgetContinue: true,
+  readCostWarning: true,
 });
 
 const moduleDirectory = dirname(fileURLToPath(import.meta.url));

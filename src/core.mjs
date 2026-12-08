@@ -3,7 +3,7 @@ import { realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { randomUUID } from 'node:crypto';
-import { reportRetentionChars, storedReportRetention } from './budget-sizing.mjs';
+import { reportRetentionChars, storedReportRetention, storedWriteRetention } from './budget-sizing.mjs';
 import { LeaseManager, getGitDir } from './lease.mjs';
 import { JobStore } from './store.mjs';
 import { Runner } from './runner.mjs';
@@ -372,6 +372,15 @@ export function reportAgentContext(budgetSizing) {
     keepRecentToolResults: 16,
   });
 }
+/**
+ * A write worker's durable context. Retention follows the declared read set
+ * (the retentionChars start echoed), so a worker is not made to re-read notes
+ * it was told to read; a record without one keeps the context default.
+ */
+export function writeAgentContext(prior, budgetSizing, callbacks = {}) {
+  const maxToolChars = storedWriteRetention(budgetSizing?.retentionChars);
+  return new AgentContext(prior, { ...callbacks, ...(maxToolChars ? { maxToolChars } : {}) });
+}
 
 export function createCore({ store, runner, worker, snapshots, leases, config = {}, now, sessionStartedAt } = {}) {
   // The no-argument job list is scoped to this server session. The wall clock
@@ -612,7 +621,7 @@ export function createCore({ store, runner, worker, snapshots, leases, config = 
         const context =
           job.mode === 'report'
             ? reportAgentContext(job.budgetSizing)
-            : new AgentContext(prior, { onAppend: api.appendMessage, onAppendBatch: api.appendMessages });
+            : writeAgentContext(prior, job.budgetSizing, { onAppend: api.appendMessage, onAppendBatch: api.appendMessages });
         const repair = repairBrief(api.defects);
         const totalTurns = job.budget?.maxTurns ?? loaded?.config.limits.maxTurns,
           totalUsd = job.budget?.maxUsd ?? loaded?.config.limits.maxUsd;
@@ -1703,11 +1712,15 @@ export function createCore({ store, runner, worker, snapshots, leases, config = 
               ...(opts.applyThenVerifyTimeoutSec !== undefined ? { applyThenVerifyTimeoutSec: opts.applyThenVerifyTimeoutSec } : {}),
               ...(opts.applyThenVerifyIn !== undefined ? { applyThenVerifyIn: opts.applyThenVerifyIn } : {}),
               ...(opts.applyThenVerifyTolerate !== undefined ? { applyThenVerifyTolerate: opts.applyThenVerifyTolerate } : {}),
+              ...(opts.applyThenVerifyFormat !== undefined ? { applyThenVerifyFormat: opts.applyThenVerifyFormat } : {}),
               ...(applyThenVerifyTestOutput ? { applyThenVerifyTestOutput } : {}),
               ...(opts.unsafePolicyOnlyVerifier !== undefined ? { unsafePolicyOnlyVerifier: opts.unsafePolicyOnlyVerifier } : {}),
               ...(opts.signal ? { signal: opts.signal } : {}),
             }
-          : {}),
+          : // Without a command the manager refuses the dependent option by name.
+            opts.applyThenVerifyFormat !== undefined
+            ? { applyThenVerifyFormat: opts.applyThenVerifyFormat }
+            : {}),
       });
     },
     async cancel(id, opts = {}) {
