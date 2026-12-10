@@ -8,6 +8,7 @@ import {
   normalizeApplyVerify,
   publicApplyFormat,
   suggestTestOutput,
+  suggestTestOutputFromSource,
   parseCustomTestOutput,
   publicApplyVerify,
   tolerateFailures,
@@ -610,4 +611,65 @@ test('the builtin collector reads the incident runner output as format none, but
   const tabbed = collect('FAIL\texample.com/pkg\t0.012s\n');
   assert.equal(tabbed.format, 'go');
   assert.deepEqual([...tabbed.failures.keys()], ['package example.com/pkg']);
+});
+
+const INCIDENT_RUNNER_SOURCE = [
+  "const { readdirSync } = require('node:fs');",
+  '// prints `FAIL ${nothing}` style lines',
+  'let passed = 0;',
+  'let failed = 0;',
+  'for (const file of files) {',
+  '  for (const t of run(file)) {',
+  '    if (t.ok) passed += 1;',
+  '    else {',
+  '      failed += 1;',
+  '      console.log(`FAIL ${file} :: ${t.name}:`);',
+  '      console.log(`  ${t.error?.message ?? `${t.error}`}`);',
+  '    }',
+  '  }',
+  '}',
+  'console.log(`[TEST RUNNER] ${passed} passed, ${failed} failed`);',
+  '',
+].join('\n');
+
+test('suggestTestOutputFromSource reads the incident runner source into exactly the incident templates', () => {
+  assert.deepEqual(suggestTestOutputFromSource(INCIDENT_RUNNER_SOURCE), {
+    failureLine: 'FAIL {file} :: {name}:',
+    summaryLine: '[TEST RUNNER] {passed} passed, {failed} failed',
+  });
+});
+
+test('suggestTestOutputFromSource needs one failure template and one summary template', () => {
+  const failureOnly = 'console.log(`FAIL ${file} :: ${t.name}:`);\n';
+  assert.equal(suggestTestOutputFromSource(failureOnly), undefined, 'no summary');
+  const twoShapes = `${INCIDENT_RUNNER_SOURCE}console.log(\`✗ \${file} › \${name}\`);\n`;
+  assert.equal(suggestTestOutputFromSource(twoShapes), undefined, 'two failure shapes');
+  const twoSummaries = `${INCIDENT_RUNNER_SOURCE}console.log(\`Summary: \${failed} failed, \${passed} passed\`);\n`;
+  assert.equal(suggestTestOutputFromSource(twoSummaries), undefined, 'two summary shapes');
+  const noTemplates = "console.log('FAIL ' + file + ' :: ' + name);\nconsole.log(passed + ' passed, ' + failed + ' failed');\n";
+  assert.equal(suggestTestOutputFromSource(noTemplates), undefined, 'string concatenation is not read');
+});
+
+test('suggestTestOutputFromSource ignores literals in comments and strings, and never throws on garbage', () => {
+  const commented = INCIDENT_RUNNER_SOURCE.replace(
+    '      console.log(`FAIL ${file} :: ${t.name}:`);',
+    '      // console.log(`FAIL ${file} :: ${t.name}:`);',
+  );
+  assert.notEqual(commented, INCIDENT_RUNNER_SOURCE);
+  assert.equal(suggestTestOutputFromSource(commented), undefined, 'the only failure literal is in a comment');
+  const quoted = INCIDENT_RUNNER_SOURCE.replace(
+    '      console.log(`FAIL ${file} :: ${t.name}:`);',
+    "      note('`');\n      console.log(`FAIL ${file} :: ${t.name}:`);",
+  );
+  assert.deepEqual(suggestTestOutputFromSource(quoted)?.failureLine, 'FAIL {file} :: {name}:', 'a quoted backtick does not open a literal');
+  for (const garbage of [undefined, null, 42, {}, '', '`', '`${', '`${`${`', '${'.repeat(1000), '`'.repeat(5001), 'a'.repeat(100_000)])
+    assert.equal(suggestTestOutputFromSource(garbage), undefined, String(garbage).slice(0, 20));
+  const multiline = 'console.log(`FAIL ${file} :: ${name}:\n`);\nconsole.log(`[TEST RUNNER] ${a} passed, ${b} failed`);\n';
+  assert.equal(suggestTestOutputFromSource(multiline), undefined, 'a literal with a newline is skipped');
+});
+
+test('publicApplyVerify keeps the inferred-testOutput tolerance format and drops unknown ones', () => {
+  assert.equal(publicApplyVerify({ outcome: 'PASSED', toleranceFormat: 'inferred-testOutput' }).toleranceFormat, 'inferred-testOutput');
+  assert.equal(publicApplyVerify({ outcome: 'PASSED', toleranceFormat: 'repo-testOutput' }).toleranceFormat, 'repo-testOutput');
+  assert.equal(publicApplyVerify({ outcome: 'PASSED', toleranceFormat: 'made-up' }).toleranceFormat, undefined);
 });

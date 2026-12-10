@@ -2259,6 +2259,22 @@ const psSuitesOnly = (value) =>
     (finding) => !finding?.mustRun || finding.code === 'process-inspection-suite' || finding.code === 'process-inspection-tests',
   );
 
+/** The start-time suggestion line for a runner whose source revealed testOutput templates, or undefined. */
+function testOutputSuggestionLine(value) {
+  const suggestion = value?.testOutputSuggestion;
+  if (
+    !suggestion ||
+    typeof suggestion !== 'object' ||
+    typeof suggestion.failureLine !== 'string' ||
+    typeof suggestion.summaryLine !== 'string'
+  )
+    return undefined;
+  if (!suggestion.failureLine || !suggestion.summaryLine) return undefined;
+  const failureLine = JSON.stringify(suggestion.failureLine.slice(0, 200));
+  const summaryLine = JSON.stringify(suggestion.summaryLine.slice(0, 200));
+  return `verifier preflight: ${value.customRunner || 'the custom runner'} prints output Offload cannot parse and .offload.json sets no testOutput; add "testOutput": {"failureLine": ${failureLine}, "summaryLine": ${summaryLine}} (inferred from the runner source; review before use) to .offload.json before starting so the pre-existing comparison and applyThenVerifyTolerate can name its failures`;
+}
+
 /** The refusal `offload_start` raises for blocking findings, before any job exists. */
 export function verifierBlockingMessage(value) {
   const blocking = Array.isArray(value?.blocking) ? value.blocking : [];
@@ -2296,6 +2312,7 @@ export function verifierBlockingMessage(value) {
       value?.customRunner
         ? `verifier preflight: ${value.customRunner} is a custom runner; baseline-diff can compare only node:test/TAP/jest/vitest/pytest/go/cargo output, so verifierMode "baseline-diff" is not an alternative here; ${customRunnerAlternative(value)}`
         : undefined,
+      testOutputSuggestionLine(value),
       value?.mustRunBlockers && psSuitesOnly(value)
         ? 'The blocked suites are in ownedPaths and fail in every test: omit testCommand (or drop them from it) and verify them in the primary with offload_apply verifiedBy, since applyThenVerify runs under the same sandbox.'
         : value?.mustRunBlockers
@@ -2347,6 +2364,7 @@ export function verifierPreflightLines(value, { lean = false } = {}) {
           : `verifier session warning: ${failure.jobId} (${failure.kind}): ${(failure.inCommand ?? failure.files).join(', ') || 'offending files unknown'}; exclude these files from testCommand and check them in the primary before spending again`,
     ),
     narrowingLine(value),
+    testOutputSuggestionLine(value),
     ...(Number.isInteger(value.mustRunBlockers) && value.mustRunBlockers && !psSuitesOnly(value)
       ? [
           `verifier preflight: ${value.mustRunBlockers} blocker(s) are in files the job owns (ownedPaths), so testCommand must keep running them${
@@ -2437,6 +2455,15 @@ export function compactVerifierPreflight(value) {
   return {
     ...(value.status ? { status: value.status } : {}),
     ...(value.customRunner ? { customRunner: value.customRunner } : {}),
+    ...(testOutputSuggestionLine(value)
+      ? {
+          testOutputSuggestion: {
+            failureLine: value.testOutputSuggestion.failureLine.slice(0, 200),
+            summaryLine: value.testOutputSuggestion.summaryLine.slice(0, 200),
+            inferred: 'runner-source',
+          },
+        }
+      : {}),
     scannedFiles: value.scannedFiles ?? 0,
     limited: value.limited === true,
     counts: {

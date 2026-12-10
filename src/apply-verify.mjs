@@ -349,6 +349,100 @@ export function suggestTestOutput(text) {
   return undefined;
 }
 
+const SOURCE_MAX_LITERAL_CHARS = 400;
+const SOURCE_MAX_LITERALS = 5000;
+
+// Each backtick string literal of a JS source with every `${...}` replaced by `1`;
+// literals that are long, contain a newline, or never close are skipped.
+function templateLiteralsOf(source) {
+  const out = [];
+  const n = source.length;
+  let i = 0;
+  while (i < n && out.length < SOURCE_MAX_LITERALS) {
+    const char = source[i];
+    const next = source[i + 1];
+    if (char === '/' && next === '/') {
+      while (i < n && source[i] !== '\n') i += 1;
+    } else if (char === '/' && next === '*') {
+      const end = source.indexOf('*/', i + 2);
+      i = end < 0 ? n : end + 2;
+    } else if (char === "'" || char === '"') {
+      i += 1;
+      while (i < n && source[i] !== char && source[i] !== '\n') i += source[i] === '\\' ? 2 : 1;
+      i += 1;
+    } else if (char === '`') {
+      let rendered = '';
+      let valid = true;
+      i += 1;
+      while (i < n && source[i] !== '`') {
+        if (source[i] === '\\') {
+          const escaped = source[i + 1];
+          if (escaped === 'n' || escaped === 'r' || escaped === undefined) valid = false;
+          else rendered += escaped;
+          i += 2;
+        } else if (source[i] === '$' && source[i + 1] === '{') {
+          let depth = 1;
+          i += 2;
+          while (i < n && depth > 0) {
+            if (source[i] === '{') depth += 1;
+            else if (source[i] === '}') depth -= 1;
+            i += 1;
+          }
+          rendered += '1';
+        } else {
+          if (source[i] === '\n') valid = false;
+          rendered += source[i];
+          i += 1;
+        }
+        if (rendered.length > SOURCE_MAX_LITERAL_CHARS) valid = false;
+        if (!valid && rendered.length > SOURCE_MAX_LITERAL_CHARS) {
+          // A runaway literal is abandoned at its closing backtick, which may be far away.
+          const end = source.indexOf('`', i);
+          i = end < 0 ? n : end;
+        }
+      }
+      if (i < n && valid) out.push(rendered);
+      i += 1;
+    } else i += 1;
+  }
+  return out;
+}
+
+/**
+ * Derive .offload.json `testOutput` templates from a custom runner's JS source:
+ * the template literals that print one failure line and one summary line, with
+ * each interpolation rendered as `1`. Returns `{ failureLine, summaryLine }`
+ * only when the source has exactly one failure template and one summary
+ * template that the same derivation and self-consistency check as
+ * suggestTestOutput accept; otherwise undefined. Never throws.
+ */
+export function suggestTestOutputFromSource(text) {
+  try {
+    let input = typeof text === 'string' ? text : '';
+    if (input.length > CUSTOM_MAX_SCAN_CHARS) input = input.slice(0, CUSTOM_MAX_SCAN_CHARS);
+    const failures = new Map();
+    const summaries = new Set();
+    for (const literal of templateLiteralsOf(input)) {
+      const line = stripTerminalControls(literal).trimEnd();
+      const failure = failureTemplateOf(line);
+      if (failure !== undefined) {
+        if (!failures.has(failure)) failures.set(failure, line);
+        continue;
+      }
+      const summary = summaryTemplateOf(line);
+      if (summary !== undefined) summaries.add(summary);
+    }
+    if (failures.size !== 1 || summaries.size !== 1) return undefined;
+    const [failureLine] = failures.values();
+    const [summaryLine] = summaries;
+    // One rendered failure beside a `1 passed, 1 failed` summary: the counts match.
+    const suggested = suggestTestOutput(`${failureLine}\n${summaryLine.replace('{passed}', '1').replace('{failed}', '1')}\n`);
+    return suggested ? { failureLine: suggested.failureLine, summaryLine: suggested.summaryLine } : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 function tolerateCustomFailures(result, requested, testOutput) {
   const joined = [result?.stdout, result?.stderr].filter((part) => typeof part === 'string' && part).join('\n');
   const parsed = parseCustomTestOutput(joined, testOutput);
@@ -519,7 +613,7 @@ export function publicApplyVerify(record) {
     const list = names(record[key]);
     if (list?.length) out[key] = list;
   }
-  if (record.toleranceFormat === 'repo-testOutput' || record.toleranceFormat === 'builtin') out.toleranceFormat = record.toleranceFormat;
+  if (['repo-testOutput', 'inferred-testOutput', 'builtin'].includes(record.toleranceFormat)) out.toleranceFormat = record.toleranceFormat;
   if (typeof record.toleranceRejected === 'string') out.toleranceRejected = text(record.toleranceRejected, MAX_TOLERANCE_REJECTED);
   const suggestion = cleanTestOutputSuggestion(record.toleranceSuggestion);
   if (suggestion) out.toleranceSuggestion = suggestion;

@@ -1871,3 +1871,53 @@ test('a session failure with a cause and no files prints an interpreter-startup 
   assert.match(plain, /j3 \(permission-denied\): offending files unknown; exclude these files/);
   assert.doesNotMatch(plain, /startup/);
 });
+
+const SUGGESTION = { failureLine: 'FAIL {file} :: {name}:', summaryLine: '[TEST RUNNER] {passed} passed, {failed} failed' };
+const SUGGESTION_LINE =
+  'verifier preflight: scripts/test-runner.js prints output Offload cannot parse and .offload.json sets no testOutput; add "testOutput": {"failureLine": "FAIL {file} :: {name}:", "summaryLine": "[TEST RUNNER] {passed} passed, {failed} failed"} (inferred from the runner source; review before use) to .offload.json before starting so the pre-existing comparison and applyThenVerifyTolerate can name its failures';
+
+test('the start-time testOutput suggestion is named by the refusal, the report lines and the compact preflight', (t) => {
+  const { root } = runnerFixture(t, { extra: 'console.log(`FAIL ${file} :: ${name}:`);\n' });
+  const result = preflightVerifier({ repoPath: root, testCommand: RUNNER, writeScope: ['src/**'] });
+  assert.equal(result.status, 'blocking');
+  const plain = verifierBlockingMessage(result);
+  assert.equal(plain.includes('"testOutput"'), false, 'no suggestion, no line');
+  assert.equal(
+    verifierPreflightLines(result).some((line) => line.includes('"testOutput"')),
+    false,
+  );
+  assert.equal(compactVerifierPreflight(result).testOutputSuggestion, undefined);
+
+  const suggested = { ...result, testOutputSuggestion: { ...SUGGESTION, inferred: 'runner-source' } };
+  const parts = verifierBlockingMessage(suggested).split(' | ');
+  assert.equal(parts.filter((part) => part === SUGGESTION_LINE).length, 1);
+  const runnerAt = parts.findIndex((part) => part.startsWith('verifier preflight: scripts/test-runner.js is a custom runner;'));
+  assert.ok(runnerAt >= 0);
+  assert.equal(parts[runnerAt + 1], SUGGESTION_LINE, 'the suggestion follows the custom-runner line');
+  assert.equal(verifierPreflightLines(suggested).filter((line) => line === SUGGESTION_LINE).length, 1);
+  assert.deepEqual(compactVerifierPreflight(suggested).testOutputSuggestion, { ...SUGGESTION, inferred: 'runner-source' });
+});
+
+test('a malformed testOutput suggestion renders nothing and long templates are cut to 200 characters', (t) => {
+  const { root } = runnerFixture(t);
+  const result = preflightVerifier({ repoPath: root, testCommand: RUNNER, writeScope: ['src/**'] });
+  for (const bad of [
+    undefined,
+    null,
+    'x',
+    {},
+    { failureLine: 'a' },
+    { failureLine: '', summaryLine: 'b' },
+    { failureLine: 1, summaryLine: 2 },
+  ]) {
+    const value = { ...result, testOutputSuggestion: bad };
+    assert.equal(verifierBlockingMessage(value).includes('"testOutput"'), false, JSON.stringify(bad));
+    assert.equal(compactVerifierPreflight(value).testOutputSuggestion, undefined, JSON.stringify(bad));
+  }
+  const long = { ...result, testOutputSuggestion: { failureLine: `FAIL ${'x'.repeat(500)}`, summaryLine: 'S' } };
+  assert.equal(compactVerifierPreflight(long).testOutputSuggestion.failureLine, `FAIL ${'x'.repeat(195)}`);
+  assert.equal(
+    verifierPreflightLines(long).some((line) => line.includes(JSON.stringify(`FAIL ${'x'.repeat(195)}`))),
+    true,
+  );
+});

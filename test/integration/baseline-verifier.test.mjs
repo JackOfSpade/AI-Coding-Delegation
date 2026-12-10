@@ -1571,12 +1571,18 @@ test('standard mode: an unparsed custom runner with no repo testOutput records t
     const done = await h.m.wait(started.jobId, { timeoutSec: TIMEOUT_SEC });
     assert.equal(done.status, 'VERIFY_ENV_FAILED');
     const job = await h.m.store.get(started.jobId);
-    assert.equal(job.verifyEnvironment.kind, 'temp-dir-denied');
+    // Intentionally changed: a temp-dir-denied run whose failures are unchanged and identical
+    // on the snapshot is now compared with templates inferred from the run's own output.
+    assert.equal(job.verifyEnvironment.kind, 'preexisting-unchanged');
+    assert.equal(job.verifyEnvironment.cause, 'temp-dir-denied');
+    assert.equal(job.verifyEnvironment.testOutputInferred, true);
+    assert.deepEqual(job.verifyEnvironment.tolerate, INCIDENT_NAMES);
     assert.deepEqual(job.verifyEnvironment.testOutputSuggestion, CUSTOM_TEMPLATES);
     assert.deepEqual(done.verifyEnvironment.testOutputSuggestion, CUSTOM_TEMPLATES);
+    assert.equal(snapshotCalls(h).length, 1, 'the snapshot was run and compared');
     assert.ok(
       done.report.includes(
-        `adding "testOutput": {"failureLine": "✗ {file} › {name}", "summaryLine": "[TEST RUNNER] {passed} passed, {failed} failed"} to .offload.json would let applyThenVerifyTolerate (and the pre-existing comparison) name its failures.`,
+        `adding "testOutput": {"failureLine": "✗ {file} › {name}", "summaryLine": "[TEST RUNNER] {passed} passed, {failed} failed"} to .offload.json would make them explicit.`,
       ),
     );
   } finally {
@@ -1627,13 +1633,119 @@ test('standard mode: the incident runner output without repo testOutput gets the
     const done = await h.m.wait(started.jobId, { timeoutSec: TIMEOUT_SEC });
     assert.equal(done.status, 'VERIFY_ENV_FAILED');
     const job = await h.m.store.get(started.jobId);
-    assert.equal(job.verifyEnvironment.kind, 'temp-dir-denied');
+    // Intentionally changed: the temp-dir-denied failures are now named from inferred templates.
+    assert.equal(job.verifyEnvironment.kind, 'preexisting-unchanged');
+    assert.equal(job.verifyEnvironment.cause, 'temp-dir-denied');
+    assert.equal(job.verifyEnvironment.testOutputInferred, true);
+    assert.deepEqual(job.verifyEnvironment.tolerate, INCIDENT_NAMES);
     assert.deepEqual(job.verifyEnvironment.testOutputSuggestion, INCIDENT_TEMPLATES);
+    assert.match(job.verifyEnvironment.detail, /; failure names were inferred from the runner output \(no \.offload\.json testOutput\)$/);
+    assert.equal(snapshotCalls(h).length, 1, 'the snapshot was run once');
+    assert.equal(h.workers.length, 1, 'no repair round was spent');
     assert.ok(
       done.report.includes(
-        `adding "testOutput": {"failureLine": "FAIL {file} :: {name}:", "summaryLine": "[TEST RUNNER] {passed} passed, {failed} failed"} to .offload.json would let applyThenVerifyTolerate (and the pre-existing comparison) name its failures.`,
+        `adding "testOutput": {"failureLine": "FAIL {file} :: {name}:", "summaryLine": "[TEST RUNNER] {passed} passed, {failed} failed"} to .offload.json would make them explicit.`,
       ),
     );
+    assert.ok(done.report.includes("The failure names were inferred from the runner's output (no .offload.json testOutput)"));
+  } finally {
+    h.finish();
+  }
+});
+
+test('standard mode: failures that are not temp-dir-denied keep the previous behaviour with no repo testOutput', async () => {
+  const h = await harness({ repo: withTestFile(), verify: () => incidentRun() });
+  try {
+    const started = await start(h, { verifierMode: 'standard', maxRepairRounds: 1 });
+    const done = await h.m.wait(started.jobId, { timeoutSec: TIMEOUT_SEC });
+    const job = await h.m.store.get(started.jobId);
+    assert.notEqual(job.verifyEnvironment?.kind, 'preexisting-unchanged');
+    assert.equal(job.verifyEnvironment?.testOutputInferred, undefined);
+    assert.equal(snapshotCalls(h).length, 0, 'no snapshot comparison was attempted for an unparsed custom runner');
+    assert.equal(done.verifyEnvironment?.testOutputInferred, undefined);
+  } finally {
+    h.finish();
+  }
+});
+
+const RUNNER_SOURCE = [
+  "import s0 from './tests/diag.js';",
+  'let passed = 0;',
+  'let failed = 0;',
+  'for (const t of s0) {',
+  '  try {',
+  '    t.run();',
+  '    passed += 1;',
+  '  } catch {',
+  '    failed += 1;',
+  '    console.log(`FAIL ${t.file} :: ${t.name}:`);',
+  '  }',
+  '}',
+  'console.log(`[TEST RUNNER] ${passed} passed, ${failed} failed`);',
+  '',
+].join('\n');
+const RUNNER_COMMAND = 'node --import ./scripts/stubs/register.mjs scripts/test-runner.js';
+const runnerRepo = (testOutput) => {
+  const repo = makeRepo();
+  write(join(repo, 'scripts/stubs/register.mjs'), '');
+  write(join(repo, 'scripts/test-runner.js'), RUNNER_SOURCE);
+  write(
+    join(repo, 'scripts/tests/diag.js'),
+    "import { mkdtempSync } from 'node:fs';\nexport default [{ name: 'd', run: () => mkdtempSync('/tmp/diag-') }];\n",
+  );
+  if (testOutput) write(join(repo, '.offload.json'), JSON.stringify({ testOutput }));
+  return repo;
+};
+const runnerRequest = (h) => ({
+  task: 'runner job',
+  ownedPaths: ['scripts/tests/**'],
+  repoPath: h.repo,
+  testCommand: RUNNER_COMMAND,
+  verifierMode: 'standard',
+});
+const SUGGESTION_JSON = `"testOutput": {"failureLine": "FAIL {file} :: {name}:", "summaryLine": "[TEST RUNNER] {passed} passed, {failed} failed"}`;
+
+test('start: a blocked custom runner with no repo testOutput names the suggested testOutput on refusal and records it when accepted', async () => {
+  const h = await harness({ repo: runnerRepo(), verify: () => unparseable(0) });
+  try {
+    await assert.rejects(
+      () => h.m.start(runnerRequest(h), { launch: false }),
+      (error) => {
+        assert.match(error.message, /verifier preflight refused the start/);
+        assert.ok(
+          error.message.includes(`add ${SUGGESTION_JSON} (inferred from the runner source; review before use) to .offload.json`),
+          error.message,
+        );
+        return true;
+      },
+    );
+    const accepted = await h.m.start({ ...runnerRequest(h), acceptVerifierBlockers: true }, { launch: false });
+    assert.equal(accepted.verifierPreflight.blockersAccepted, true);
+    assert.equal(accepted.verifierPreflight.customRunner, 'scripts/test-runner.js');
+    assert.deepEqual(accepted.verifierPreflight.testOutputSuggestion, { ...INCIDENT_TEMPLATES, inferred: 'runner-source' });
+    const stored = await h.m.store.get(accepted.jobId);
+    assert.deepEqual(stored.verifierPreflight.testOutputSuggestion, { ...INCIDENT_TEMPLATES, inferred: 'runner-source' });
+    await h.m.cancel(accepted.jobId);
+  } finally {
+    h.finish();
+  }
+});
+
+test('start: a repo .offload.json testOutput suppresses the runner-source suggestion', async () => {
+  const h = await harness({ repo: runnerRepo(INCIDENT_TEMPLATES), verify: () => unparseable(0) });
+  try {
+    await assert.rejects(
+      () => h.m.start(runnerRequest(h), { launch: false }),
+      (error) => {
+        assert.match(error.message, /verifier preflight refused the start/);
+        assert.equal(error.message.includes('"testOutput"'), false, error.message);
+        return true;
+      },
+    );
+    const accepted = await h.m.start({ ...runnerRequest(h), acceptVerifierBlockers: true }, { launch: false });
+    assert.equal(accepted.verifierPreflight.blockersAccepted, true);
+    assert.equal(accepted.verifierPreflight.testOutputSuggestion, undefined);
+    await h.m.cancel(accepted.jobId);
   } finally {
     h.finish();
   }

@@ -197,6 +197,8 @@ function tolerateAdvice(job, environmentFailure) {
   return ` Or apply with applyThenVerify \`${scalar(job.testCommand).slice(0, 300)}\` and applyThenVerifyTolerate [${names.map((name) => JSON.stringify(scalar(name))).join(', ')}] after confirming they fail only on the hard-coded temp path.`;
 }
 
+const INFERRED_TOLERANCE_NOTE = "tolerance parsed with templates inferred from the job's runner output (not .offload.json)";
+
 /** The suggested .offload.json testOutput for a runner whose output Offload cannot parse. */
 function testOutputAdvice(suggestion, where) {
   if (
@@ -208,6 +210,8 @@ function testOutputAdvice(suggestion, where) {
   )
     return '';
   const json = `"testOutput": {"failureLine": ${JSON.stringify(scalar(suggestion.failureLine).slice(0, 200))}, "summaryLine": ${JSON.stringify(scalar(suggestion.summaryLine).slice(0, 200))}}`;
+  if (where === 'inferred')
+    return ` The failure names were inferred from the runner's output (no .offload.json testOutput), and applyThenVerifyTolerate reads the run with the same inferred templates; adding ${json} to .offload.json would make them explicit.`;
   return where === 'environment'
     ? ` The runner's output is not a format Offload parses and .offload.json sets no testOutput; adding ${json} to .offload.json would let applyThenVerifyTolerate (and the pre-existing comparison) name its failures.`
     : ` The runner's output is not a format Offload parses and .offload.json sets no testOutput; adding ${json} to .offload.json would let applyThenVerifyTolerate name its failures.`;
@@ -240,7 +244,10 @@ function environmentLine(job, environmentFailure, { reportMode, primaryChecked, 
                         : environmentFailure.kind === 'sandbox-dominated'
                           ? " Most of the suite's child-process/Git fixtures cannot run in the verifier sandbox, so the runs are no evidence about the change: run that suite in the primary checkout, and give the next job a testCommand without those files."
                           : ''
-      }${testOutputAdvice(environmentFailure?.testOutputSuggestion, 'environment')}${
+      }${testOutputAdvice(
+        environmentFailure?.testOutputSuggestion,
+        environmentFailure?.kind === 'preexisting-unchanged' && environmentFailure.testOutputInferred === true ? 'inferred' : 'environment',
+      )}${
         // An applyThenVerify run is already acting on this very advice.
         applyRunning || job.applied === true
           ? ''
@@ -771,7 +778,8 @@ function applyVerifyLines(record, lean) {
     if (tolerated.length) {
       const exit = Number.isInteger(record.exitCode) && record.exitCode !== 0 ? `exit ${scalar(record.exitCode)}` : 'exit unknown';
       const unused = Array.isArray(record.toleratedUnused) ? record.toleratedUnused.length : 0;
-      return `applyThenVerify PASSED with ${tolerated.length} known environment-only failure${tolerated.length === 1 ? '' : 's'} tolerated (${exit}): ${tolerated.slice(0, 10).map(scalar).join(', ')}${unused ? ` (not failing this run: ${record.toleratedUnused.slice(0, 10).map(scalar).join(', ')})` : ''} — the diff was applied and the job is DONE_UNVERIFIED: the primary named these failing tests as environment-only, the server only recorded the run.${unsandboxed}${tail(lean ? 10 : 40)}`;
+      const inferredTolerance = record.toleranceFormat === 'inferred-testOutput' ? ` ${INFERRED_TOLERANCE_NOTE}` : '';
+      return `applyThenVerify PASSED with ${tolerated.length} known environment-only failure${tolerated.length === 1 ? '' : 's'} tolerated (${exit}): ${tolerated.slice(0, 10).map(scalar).join(', ')}${unused ? ` (not failing this run: ${record.toleratedUnused.slice(0, 10).map(scalar).join(', ')})` : ''} — the diff was applied and the job is DONE_UNVERIFIED: the primary named these failing tests as environment-only, the server only recorded the run.${inferredTolerance}${unsandboxed}${tail(lean ? 10 : 40)}`;
     }
     const others = Array.isArray(record.primaryChangedDuringVerify) && record.primaryChangedDuringVerify.length;
     return `applyThenVerify PASSED (${[`exit ${scalar(record.exitCode ?? 0)}`, seconds, ran].filter(Boolean).join(', ')}): ${command} — the primary's own check, run by the server after applying; the job is DONE_UNVERIFIED, not server-verified.${unsandboxed}${others ? ` Other primary files changed meanwhile: ${record.primaryChangedDuringVerify.slice(0, 20).map(scalar).join(', ')}.` : ''}${tail(lean ? 10 : 40)}`;
@@ -811,7 +819,9 @@ function applyVerifyLines(record, lean) {
           Array.isArray(record.toleranceUntolerated) && record.toleranceUntolerated.length
             ? ` (failing tests you did not name: ${record.toleranceUntolerated.slice(0, 10).map(scalar).join(', ')})`
             : ''
-        }.${record.toleranceRejected === 'unparseable-output' ? testOutputAdvice(record.toleranceSuggestion, 'tolerance') : ''}`
+        }.${record.toleranceRejected === 'unparseable-output' ? testOutputAdvice(record.toleranceSuggestion, 'tolerance') : ''}${
+          record.toleranceFormat === 'inferred-testOutput' ? ` ${INFERRED_TOLERANCE_NOTE}` : ''
+        }`
       : '';
   // A formatter's check mode is fixed by formatting, which the same call can do first.
   const formatHint =

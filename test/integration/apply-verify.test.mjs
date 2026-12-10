@@ -1563,3 +1563,67 @@ test('the same custom-format output is not tolerated without a testOutput format
     },
   });
 });
+
+const inferredEnvironment = (extra = {}) => ({
+  kind: 'preexisting-unchanged',
+  cause: 'temp-dir-denied',
+  detail: '1 failing test(s), none changed by this job; failure names were inferred from the runner output (no .offload.json testOutput)',
+  tolerate: [CUSTOM_NAME],
+  testOutputSuggestion: CUSTOM_TEST_OUTPUT,
+  ...extra,
+});
+
+test('a job whose preexisting-unchanged environment inferred its templates tolerates through them without .offload.json', async () => {
+  await run({
+    options: { check: customCheck },
+    run: async (h) => {
+      await h.store.update(h.id, { verifyEnvironment: inferredEnvironment({ testOutputInferred: true }) });
+      const result = await h.manager.apply(h.id, via(CHECK, { applyThenVerifyTolerate: [CUSTOM_NAME] }));
+      assert.equal(result.applied, true);
+      assert.equal(result.status, 'DONE_UNVERIFIED');
+      assert.equal(result.applyThenVerify.outcome, 'PASSED');
+      assert.equal(result.applyThenVerify.exitCode, 1);
+      assert.deepEqual(result.applyThenVerify.tolerated, [CUSTOM_NAME]);
+      assert.equal(result.applyThenVerify.toleranceFormat, 'inferred-testOutput');
+      assert.equal(result.applyThenVerify.toleranceRejected, undefined);
+      assert.equal(existsSync(join(h.repo, 'src', 'a.js')), true, 'the diff stays applied');
+      const job = await h.store.get(h.id);
+      assert.equal(job.applyVerify.toleranceFormat, 'inferred-testOutput');
+      assert.match(await readReport(h), /tolerance parsed with templates inferred from the job's runner output \(not \.offload\.json\)/);
+    },
+  });
+});
+
+test('a preexisting-unchanged environment without testOutputInferred keeps the unparseable-output rejection', async () => {
+  await run({
+    options: { check: customCheck },
+    run: async (h) => {
+      await h.store.update(h.id, { verifyEnvironment: inferredEnvironment() });
+      const result = await h.manager.apply(h.id, via(CHECK, { applyThenVerifyTolerate: [CUSTOM_NAME] }));
+      assert.equal(result.applied, false);
+      assert.equal(result.reverted, true);
+      assert.equal(result.applyThenVerify.outcome, 'FAILED');
+      assert.equal(result.applyThenVerify.toleranceRejected, 'unparseable-output');
+      assert.equal(result.applyThenVerify.toleranceFormat, undefined);
+      assert.equal(result.applyThenVerify.tolerated, undefined);
+      assert.equal(existsSync(join(h.repo, 'src', 'a.js')), false, 'the diff is reverted');
+    },
+  });
+});
+
+test('an inferred environment of another cause or without templates is not used for tolerance', async () => {
+  for (const env of [
+    inferredEnvironment({ testOutputInferred: true, cause: 'interpreter-startup' }),
+    inferredEnvironment({ testOutputInferred: true, testOutputSuggestion: undefined }),
+    inferredEnvironment({ testOutputInferred: true, kind: 'temp-dir-denied' }),
+  ])
+    await run({
+      options: { check: customCheck },
+      run: async (h) => {
+        await h.store.update(h.id, { verifyEnvironment: env });
+        const result = await h.manager.apply(h.id, via(CHECK, { applyThenVerifyTolerate: [CUSTOM_NAME] }));
+        assert.equal(result.applied, false, JSON.stringify(env));
+        assert.equal(result.applyThenVerify.toleranceRejected, 'unparseable-output');
+      },
+    });
+});

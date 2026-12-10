@@ -132,6 +132,8 @@ test('MCP lists exact tools, initializes, pings and dispatches', async () => {
     applyThenVerifyFormat: true,
     noEditBudgetContinue: true,
     readCostWarning: true,
+    startTestOutputSuggestion: true,
+    inferredTestOutputTolerance: true,
   });
   assert.ok(
     values.some((value) => value.id === null && value.result?.tools),

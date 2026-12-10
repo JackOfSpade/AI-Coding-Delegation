@@ -1,5 +1,5 @@
 import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
-import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
+import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { compactReport, terminalStatuses } from './report.mjs';
 import { REVIEW_PACKET_LIMITS, reviewPacketProblems } from './review-packet.mjs';
@@ -82,6 +82,7 @@ import {
   tolerateFailures,
   customParsedRun,
   suggestTestOutput,
+  suggestTestOutputFromSource,
   cleanTestOutputSuggestion,
 } from './apply-verify.mjs';
 import { loadConfig } from './config.mjs';
@@ -894,7 +895,11 @@ const safeVerifyEnvironment = (value) =>
         kind: value.kind,
         detail: String(value.detail ?? '').slice(
           0,
-          value.kind === 'preexisting-unchanged' && value.cause === 'temp-dir-denied' ? 480 : 240,
+          value.kind === 'preexisting-unchanged' && value.cause === 'temp-dir-denied'
+            ? value.testOutputInferred === true
+              ? 600
+              : 480
+            : 240,
         ),
         ...(value.cause === 'interpreter-startup' ||
         value.cause === 'random-device-denied' ||
@@ -911,6 +916,11 @@ const safeVerifyEnvironment = (value) =>
           : {}),
         ...(cleanTestOutputSuggestion(value.testOutputSuggestion)
           ? { testOutputSuggestion: cleanTestOutputSuggestion(value.testOutputSuggestion) }
+          : {}),
+        ...(value.kind === 'preexisting-unchanged' &&
+        value.testOutputInferred === true &&
+        cleanTestOutputSuggestion(value.testOutputSuggestion)
+          ? { testOutputInferred: true }
           : {}),
         ...(verifierFiles(value.files).length ? { files: verifierFiles(value.files) } : {}),
         ...(value.specifier ? { specifier: String(value.specifier).slice(0, 214) } : {}),
@@ -2092,6 +2102,13 @@ export class JobManager {
         verifierPreflight.drop = narrowed.drop.length ? narrowed.drop : drop.slice(0, 24);
         if (narrowed.command) verifierPreflight.suggestedTestCommand = narrowed.command;
         else verifierPreflight.narrowing = narrowed.reason;
+      }
+      // A custom runner whose output Offload cannot parse and no repository
+      // testOutput: offer templates read from the runner's own source, on the
+      // refused start and the accepted one alike.
+      if (verifierPreflight?.customRunner && verifierPreflight.blocking?.length) {
+        const inferred = this.#runnerSourceSuggestion(repoPath, verifierPreflight.customRunner);
+        if (inferred) verifierPreflight.testOutputSuggestion = { ...inferred, inferred: 'runner-source' };
       }
       // A write the sandbox is certain to deny ends the job VERIFY_ENV_FAILED
       // only after the worker has spent its budget, so refuse before any job
@@ -3672,6 +3689,27 @@ export class JobManager {
       parsed: custom ?? builtin,
     };
   }
+  /** Templates a custom runner's JS source suggests when the repository sets no testOutput; undefined on any doubt. */
+  #runnerSourceSuggestion(repoPath, runner) {
+    try {
+      const loaded = this.config.loaded || loadConfig({ configPath: this.config.configPath, repoPath });
+      if (loaded.repoConfig?.testOutput) return undefined;
+    } catch {
+      // An unreadable config counts as no testOutput.
+    }
+    try {
+      const root = realpathSync.native ? realpathSync.native(repoPath) : realpathSync(repoPath);
+      const file = realpathSync.native ? realpathSync.native(join(repoPath, runner)) : realpathSync(join(repoPath, runner));
+      const rel = relative(root, file);
+      if (!rel || rel.startsWith('..') || isAbsolute(rel)) return undefined;
+      const stat = statSync(file);
+      if (!stat.isFile() || stat.size > 512 * 1024) return undefined;
+      const suggested = suggestTestOutputFromSource(readFileSync(file, 'utf8'));
+      return cleanTestOutputSuggestion(suggested);
+    } catch {
+      return undefined;
+    }
+  }
   /** The repository's `.offload.json` testOutput templates, read like Core's applyThenVerify does; undefined when none or unreadable. */
   #repoTestOutput(job) {
     try {
@@ -3688,8 +3726,14 @@ export class JobManager {
    * changes across repair rounds, so one run serves the whole job. A baseline
    * that cannot be obtained is reported as unavailable, never as a pass.
    */
-  async #baselineRun(job, { timeoutSec }) {
-    const key = [job.id, job.before, job.testCommand, timeoutSec].join('\0');
+  async #baselineRun(job, { timeoutSec, testOutput }) {
+    const key = [
+      job.id,
+      job.before,
+      job.testCommand,
+      timeoutSec,
+      testOutput ? JSON.stringify([testOutput.failureLine, testOutput.summaryLine]) : '',
+    ].join('\0');
     const cached = this.baselineRuns.get(key);
     if (cached) return { ...cached, cached: true };
     const unavailable = (cancelled = false) => ({
@@ -3721,7 +3765,7 @@ export class JobManager {
         timeoutSec,
         onOutput: collector.push,
       });
-      const run = this.#parsedRun(verify, collector, { testOutput: this.#repoTestOutput(job) });
+      const run = this.#parsedRun(verify, collector, { testOutput: testOutput ?? this.#repoTestOutput(job) });
       const environment =
         verify.verdict !== 'PASS' && run.sandboxed
           ? classifyVerifierEnvironment(verify, { workspacePath: workspace.path, writeScope: writeScope(job) })
@@ -4009,7 +4053,24 @@ export class JobManager {
           stopsEarly: commandStopsEarly(job.testCommand),
         });
         const repoTestOutput = this.#repoTestOutput(job);
-        const resultRun = this.#parsedRun(verify, collector, { testOutput: repoTestOutput });
+        // With no repository testOutput, a run whose every failure is temp-dir-denied
+        // is read with templates inferred from its own output, so the failures can
+        // be named and compared with the snapshot's.
+        let inferred;
+        if (!repoTestOutput && tempDenied) {
+          try {
+            inferred = cleanTestOutputSuggestion(
+              suggestTestOutput(
+                [verify.result?.stdout, verify.result?.stderr].filter((part) => typeof part === 'string' && part).join('\n'),
+              ),
+            );
+          } catch {
+            inferred = undefined;
+          }
+        }
+        const resultRun = this.#parsedRun(verify, collector, { testOutput: repoTestOutput ?? inferred });
+        // A builtin-parsed run ignores the templates: nothing was inferred then.
+        if (inferred && resultRun.parsed?.format !== 'repo-testOutput') inferred = undefined;
         const parsed = resultRun.parsed;
         const usable =
           resultRun.sandboxed &&
@@ -4027,7 +4088,7 @@ export class JobManager {
         const changedTests = usable ? this.#changedTestNames(job) : undefined;
         const failing = usable ? [...parsed.failures.keys()] : [];
         if (changedTests && !failing.some((name) => failingTestChanged(name, changedTests))) {
-          const snapshotRun = await this.#baselineRun(job, { timeoutSec: job.verifierTimeoutSec });
+          const snapshotRun = await this.#baselineRun(job, { timeoutSec: job.verifierTimeoutSec, testOutput: inferred });
           const decision = compareFailureRuns({ baseline: snapshotRun.run, result: resultRun });
           if (decision.status === 'compared' && decision.pass && !decision.regression && !decision.newFailures?.length) {
             const baseline = describeBaseline(decision, {
@@ -4054,9 +4115,10 @@ export class JobManager {
               kind: 'preexisting-unchanged',
               ...(tempDenied ? { cause: 'temp-dir-denied' } : {}),
               failingTests: failing.slice(0, 64),
-              detail: `${failing.length} failing test(s), none changed by this job, fail identically on the untouched start snapshot (${shown.join('; ')}${failing.length > shown.length ? '; …' : ''}); a repair round cannot fix them: check them in the primary checkout${fixedNote}${tempDenied ? '; their failures are temp-dir-denied (hard-coded system temp path)' : ''}`,
+              detail: `${failing.length} failing test(s), none changed by this job, fail identically on the untouched start snapshot (${shown.join('; ')}${failing.length > shown.length ? '; …' : ''}); a repair round cannot fix them: check them in the primary checkout${fixedNote}${tempDenied ? '; their failures are temp-dir-denied (hard-coded system temp path)' : ''}${inferred ? '; failure names were inferred from the runner output (no .offload.json testOutput)' : ''}`,
               ...(fixedNote ? { fixed, snapshotFailures } : {}),
               ...(tolerate.length ? { tolerate } : {}),
+              ...(inferred ? { testOutputInferred: true, testOutputSuggestion: inferred } : {}),
             };
           }
         }
@@ -4103,7 +4165,7 @@ export class JobManager {
                 )
               : undefined;
           const cleaned = cleanTestOutputSuggestion(suggested);
-          if (cleaned) environment = { ...environment, testOutputSuggestion: cleaned };
+          if (cleaned && !environment.testOutputSuggestion) environment = { ...environment, testOutputSuggestion: cleaned };
         } catch {
           // A suggestion is advisory: any doubt leaves the environment as classified.
         }
@@ -5067,6 +5129,23 @@ export class JobManager {
     if (job.mode === 'report') throw new Error('report jobs never integrate into the primary checkout');
     if (!final(job.status)) throw new Error('job is still running');
     job = await this.#settleOrphanedApplyVerify(job, { callerRuns: true });
+    // No repository templates reached Core, but the job's own classification
+    // inferred them from its runner output: tolerance reads the same way.
+    if (plan?.tolerate && !plan.testOutput) {
+      const stored = safeVerifyEnvironment(job.verifyEnvironment);
+      if (
+        stored?.kind === 'preexisting-unchanged' &&
+        stored.cause === 'temp-dir-denied' &&
+        stored.testOutputInferred === true &&
+        stored.testOutputSuggestion
+      ) {
+        plan.testOutput = {
+          failureLine: stored.testOutputSuggestion.failureLine,
+          summaryLine: stored.testOutputSuggestion.summaryLine,
+        };
+        plan.testOutputSource = 'inferred';
+      }
+    }
     // Checked before the integration journal below: reconciling that journal
     // would rewrite the record of a run another process is still executing.
     if (job.applyVerifyIntent === true)
@@ -5453,7 +5532,9 @@ export class JobManager {
         // A tolerated run keeps its real (non-zero) exit code and names the
         // failures the caller accepted; a rejected tolerance keeps the failure
         // and says why it was not applied.
-        ...(tolerance && plan.testOutput ? { toleranceFormat: 'repo-testOutput' } : {}),
+        ...(tolerance && plan.testOutput
+          ? { toleranceFormat: plan.testOutputSource === 'inferred' ? 'inferred-testOutput' : 'repo-testOutput' }
+          : {}),
         ...(toleratedPass
           ? { tolerated: tolerance.tolerated, ...(tolerance.unused.length ? { toleratedUnused: tolerance.unused } : {}) }
           : tolerance
