@@ -173,8 +173,13 @@ class ReadPage {
 export const TOOL_DEFINITIONS = Object.freeze([
   schema(
     'read_file',
-    `Read a bounded UTF-8 byte window of a repository file before editing it. limit is a byte count of at most ${DEFAULT_READ_CAP} per call (omit it for the default). If output ends [truncated; next offset N], continue with exactly offset N.`,
-    { path: str, offset: { type: 'integer', minimum: 0 }, limit: { type: 'integer', minimum: 1, maximum: DEFAULT_READ_CAP } },
+    `Read a bounded UTF-8 byte window of a repository file before editing it. limit is a byte count of at most ${DEFAULT_READ_CAP} per call (omit it for the default). Set lineNumbers true for exact 1-based source line numbers. If output ends [truncated; next offset N], continue with exactly offset N.`,
+    {
+      path: str,
+      offset: { type: 'integer', minimum: 0 },
+      limit: { type: 'integer', minimum: 1, maximum: DEFAULT_READ_CAP },
+      lineNumbers: { type: 'boolean' },
+    },
     ['path'],
   ),
   schema('list_dir', 'List a repository directory.', { path: str }, []),
@@ -300,6 +305,7 @@ export class LocalTools {
     runCommand,
     readCap = DEFAULT_READ_CAP,
     outputCap = DEFAULT_OUTPUT_CAP,
+    lineNumbers = false,
     fileSystem = fs,
     gitExec = execFileAsync,
   } = {}) {
@@ -322,6 +328,7 @@ export class LocalTools {
     this.runner = runCommand;
     this.readCap = readCap;
     this.outputCap = outputCap;
+    this.lineNumbers = lineNumbers;
     this.fs = fileSystem;
     this.gitExec = gitExec;
     this.readHashes = new Map();
@@ -687,13 +694,36 @@ export class LocalTools {
     }
     return bytes;
   }
-  async read_file({ path: file, offset, limit } = {}) {
+  async #lineNumberAt(handle, offset) {
+    let newlines = 0;
+    const buffer = Buffer.allocUnsafe(Math.min(64 * 1024, Math.max(1, offset)));
+    for (let position = 0; position < offset;) {
+      const { bytesRead } = await handle.read(buffer, 0, Math.min(buffer.length, offset - position), position);
+      if (!bytesRead) throw new Error('File changed while being read');
+      for (let index = 0; index < bytesRead; index++) if (buffer[index] === 10) newlines++;
+      position += bytesRead;
+    }
+    return newlines + 1;
+  }
+  async read_file({ path: file, offset, limit, lineNumbers = this.lineNumbers } = {}) {
+    if (typeof lineNumbers !== 'boolean') throw new Error('lineNumbers must be a boolean');
     const canonical = this.#readable(file);
     const { handle, size, identity } = await this.#openText(canonical, file);
     try {
       const start = boundedInt(offset, 0, size, 'offset');
       const window = boundedInt(limit, this.readCap, this.readCap, 'limit');
-      const output = await this.#readProjection(handle, size, start, window);
+      let output = await this.#readProjection(handle, size, start, window);
+      if (lineNumbers) {
+        let line = await this.#lineNumberAt(handle, start);
+        output = output
+          .split('\n')
+          .map((text, index, lines) => {
+            if (index === lines.length - 1 && /^\[truncated; next offset \d+\]$/.test(text)) return text;
+            if (index === lines.length - 1 && text === '') return text;
+            return `${String(line++).padStart(6)} | ${text}`;
+          })
+          .join('\n');
+      }
       // Retain a full content fingerprint only for files we will permit an
       // exact edit on.  It is streamed, never loaded as one unbounded string.
       if (size <= MAX_EDITABLE_BYTES) {
@@ -708,6 +738,17 @@ export class LocalTools {
     } finally {
       await handle.close();
     }
+  }
+  unreadRelevantPaths(entries = []) {
+    const normalized = new Set([...this.readHashes.keys()].map((file) => this.#relative(file)));
+    return (entries ?? []).flatMap((entry) => {
+      if (typeof entry !== 'string') return [];
+      const raw = entry.replace(/ \(read_file offset .*\)$/, '');
+      const match = /^(.*?):\d{1,7}-\d{1,7}$/.exec(raw);
+      const file = match?.[1] ?? raw;
+      if (!file || /[*?{}]/.test(file) || normalized.has(file)) return [];
+      return [file];
+    });
   }
   /**
    * Server-only (deliberately absent from the advertised tool definitions):

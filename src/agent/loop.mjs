@@ -101,6 +101,8 @@ const CAPPED_IMPLEMENTATION_RECOVERY_REMINDER = 'Continue implementation using a
 const BUDGET_FINISH_RECOVERY_MESSAGE = 'Call the finish tool now.';
 const REPORT_FINISH_MESSAGE =
   'The report budget is nearly exhausted. Stop reading now. Call finish as the sole tool call with a detailed report of findings already gathered, including uncertainties and unfinished work. Limits: summary is 1-2 sentences, at most 1500 characters; everything else goes in report, even if incomplete; concerns and testsRun are arrays of short strings.';
+const REPORT_UNREAD_PATHS_NUDGE = (paths) =>
+  `Before finishing, read these declared relevantPaths files (or explain in finish.concerns why each cannot be read): ${paths.join(', ')}. Use read_file with lineNumbers:true for exact citation lines. Then call finish.`;
 // The one retry a report finalization gets when the output cap cut its finish.
 const REPORT_FINISH_SHORTER_MESSAGE =
   'Your finish call was cut off by the output cap and was not run. Call finish again now as the sole tool call with a shorter report (at most about 8000 characters): most important findings first, no further reading, no long reasoning. summary is 1-2 sentences.';
@@ -457,6 +459,7 @@ export class AgentLoop {
     // tools a worker may execute or exposes the verifier command to it.
     serverVerifierConfigured = false,
     reportMode = false,
+    relevantPaths = [],
     checkOwnedPaths,
     // function(finishArgs) -> Promise<check>; see src/review-packet.mjs.
     checkReviewPacket,
@@ -530,6 +533,7 @@ export class AgentLoop {
     if (reportMode && names.some((name) => ['write_file', 'edit_file'].includes(name)))
       throw new TypeError('reportMode requires read-only tools');
     this.reportMode = reportMode;
+    this.relevantPaths = Array.isArray(relevantPaths) ? [...relevantPaths] : [];
     this.serverVerifierConfigured = serverVerifierConfigured;
   }
   #currentReservationModels() {
@@ -680,6 +684,7 @@ export class AgentLoop {
     let reviewPacketCheck;
     // A report finish with a summary but no detailed report gets one ask for it.
     let missingReportAskUsed = false;
+    let reportUnreadPathsNudgeUsed = false;
     let noFinishRecoveries = 0;
     // Re-armed by any later turn that ran its tool calls.
     let noFinishRecoveryArmed = true;
@@ -1785,6 +1790,28 @@ export class AgentLoop {
             await this.context.flush();
             await settleCappedImplementationRecovery();
             await this.progress?.({ turn, usage: totalUsage, costUsd: this.meter.usd, action: 'owned_paths_completion_check' });
+            continue;
+          }
+        }
+        if (
+          this.reportMode &&
+          finishIndex !== -1 &&
+          !reportUnreadPathsNudgeUsed &&
+          turn < this.maxTurns &&
+          !budgetFinishRecovery &&
+          !reportFinalizationUsed &&
+          typeof this.tools.unreadRelevantPaths === 'function'
+        ) {
+          const unread = this.tools.unreadRelevantPaths(this.relevantPaths);
+          if (unread.length) {
+            reportUnreadPathsNudgeUsed = true;
+            await this.context.addBatch([
+              assistant,
+              { role: 'tool', tool_call_id: calls[finishIndex].id, name: 'finish', content: REPORT_UNREAD_PATHS_NUDGE(unread) },
+            ]);
+            await this.context.flush();
+            await settleCappedImplementationRecovery();
+            await this.progress?.({ turn, usage: totalUsage, costUsd: this.meter.usd, action: 'report_unread_paths_nudge' });
             continue;
           }
         }

@@ -5806,6 +5806,36 @@ const reportFinishProtocolRun = async (turns, extra = {}) => {
 };
 const draftFinish = (report, id, summary = 'Survey findings.') => call('finish', JSON.stringify({ summary, report }), id);
 
+test('a report finish is nudged with the unread declared files when turns remain', async () => {
+  const context = new AgentContext();
+  let unreadChecks = 0;
+  let finishesExecuted = 0;
+  const loop = new AgentLoop({
+    provider: providerFor([
+      [call('finish', JSON.stringify({ summary: 'Survey', report: 'Draft findings.' }), 'f1')],
+      [call('finish', JSON.stringify({ summary: 'Survey', report: 'Final findings.' }), 'f2')],
+    ]),
+    tools: {
+      execute: async (name, args) => {
+        assert.equal(name, 'finish');
+        finishesExecuted++;
+        return { finish: args };
+      },
+      unreadRelevantPaths: () => (unreadChecks++ === 0 ? ['src/unread.js', 'src/also-unread.js'] : []),
+    },
+    context,
+    maxTurns: 6,
+    reportMode: true,
+    relevantPaths: ['src/unread.js', 'src/also-unread.js'],
+    toolDefinitions: availableToolDefinitions({ readOnly: true }),
+  });
+  const result = await loop.run({ task: 'Inspect the declared files' });
+  assert.equal(result.status, 'DONE');
+  assert.equal(finishesExecuted, 1, 'the first finish is corrected without execution');
+  assert.equal(unreadChecks, 1, 'the finish nudge is bounded to once');
+  assert.ok(context.snapshot().some((message) => message.role === 'tool' && /src\/unread\.js, src\/also-unread\.js/.test(message.content)));
+});
+
 test('a report round that fails finish-protocol after its corrections keeps the drafted report', async () => {
   const { result, executed, progress } = await reportFinishProtocolRun([
     [call('read_file', '{"path":"a.js"}', 'r1')],

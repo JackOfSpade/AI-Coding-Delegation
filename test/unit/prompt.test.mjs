@@ -43,6 +43,11 @@ test('every worker brief states read_file byte limit, even without finite-turn g
     assert.match(prompt, /continuing at the exact offset N printed after \[truncated; next offset N\]/);
   }
 });
+test('report briefs require exact line-numbered reads and coverage of declared files', async () => {
+  const prompt = await buildSystemPrompt({ mode: 'report', relevantPaths: ['src/a.js', 'src/b.js'] });
+  assert.match(prompt, /Set lineNumbers:true on every read_file call/);
+  assert.match(prompt, /Read every declared literal file in Relevant starting paths/);
+});
 test('write prompt gives finite remaining-turn guidance without changing report prompts', async () => {
   const prompt = await buildSystemPrompt({ ownedPaths: ['src/**'], remainingTurns: 3 });
   assert.match(prompt, /3 model turns available/);

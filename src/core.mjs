@@ -596,7 +596,12 @@ export function createCore({ store, runner, worker, snapshots, leases, config = 
                 });
               }
             : undefined;
-        const tools = new LocalTools({ repoPath: executionPath, policy, ...(runCommand ? { runCommand } : {}) });
+        const tools = new LocalTools({
+          repoPath: executionPath,
+          policy,
+          lineNumbers: job.mode === 'report',
+          ...(runCommand ? { runCommand } : {}),
+        });
         let pricing = job.pricingSnapshot || config.pricingTable || loadPricing(providerConfig.pricing);
         if (!pricing && providerConfig.pricingFile) {
           const pricePath = execution
@@ -663,6 +668,7 @@ export function createCore({ store, runner, worker, snapshots, leases, config = 
           model: profile.model,
           maxTurns: remainingTurns,
           reportMode: job.mode === 'report',
+          relevantPaths: job.mode === 'report' ? job.relevantPaths || [] : [],
           timeoutMs: remainingTimeoutMs,
           maxUsd: remainingUsd,
           now: nowMs,

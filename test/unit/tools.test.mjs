@@ -39,6 +39,7 @@ test('tool definitions have stable names and read/edit protects concurrent write
   assert.match(TOOL_DEFINITIONS[0].function.description, /\[truncated; next offset N\].*exactly offset N/);
   // The advertised bound is the enforced one: a schema-valid limit must never be refused by the tool.
   assert.equal(TOOL_DEFINITIONS[0].function.parameters.properties.limit.maximum, 64_000);
+  assert.equal(TOOL_DEFINITIONS[0].function.parameters.properties.lineNumbers.type, 'boolean');
   assert.match(TOOL_DEFINITIONS[0].function.description, /limit is a byte count of at most 64000 per call/);
   assert.match(TOOL_DEFINITIONS[5].function.description, /one complete owned repository file/);
   assert.match(TOOL_DEFINITIONS[5].function.description, /Put all source content in content, never in prose/);
@@ -51,6 +52,27 @@ test('tool definitions have stable names and read/edit protects concurrent write
   await tools.read_file({ path: 'a.txt' });
   await writeFile(path.join(dir, 'a.txt'), 'human change');
   await assert.rejects(() => tools.edit_file({ path: 'a.txt', old_string: 'human', new_string: 'x' }), /stale/);
+});
+test('read_file can return exact 1-based line prefixes, including when paging from a byte offset', async () => {
+  const dir = await trackedTemp('offload-line-numbers-');
+  await writeFile(path.join(dir, 'lines.txt'), 'first\nsecond\nthird\n');
+  const tools = new LocalTools({ repoPath: dir, ownedPaths: ['*.txt'] });
+  assert.equal(await tools.read_file({ path: 'lines.txt', lineNumbers: true }), '     1 | first\n     2 | second\n     3 | third\n');
+  assert.equal(
+    await tools.read_file({ path: 'lines.txt', offset: Buffer.byteLength('first\n'), lineNumbers: true }),
+    '     2 | second\n     3 | third\n',
+  );
+});
+test('report tools track unread literal relevant paths and accept ranged declarations as reads', async () => {
+  const dir = await trackedTemp('offload-relevant-reads-');
+  await writeFile(path.join(dir, 'seen.js'), 'one\ntwo\n');
+  const tools = new LocalTools({ repoPath: dir, ownedPaths: [], lineNumbers: true });
+  assert.equal(await tools.read_file({ path: 'seen.js' }), '     1 | one\n     2 | two\n', 'report-mode defaults to numbered output');
+  await tools.read_file({ path: 'seen.js' });
+  assert.deepEqual(
+    tools.unreadRelevantPaths(['seen.js', 'unseen.js:2-4 (read_file offset 4, about 1 read; read outside the range only if needed)']),
+    ['unseen.js'],
+  );
 });
 test('edit_file inserts replacement text literally, without $ pattern expansion', async () => {
   const { dir, tools } = await fixture();
