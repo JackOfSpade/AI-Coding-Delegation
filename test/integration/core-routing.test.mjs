@@ -3146,6 +3146,7 @@ for (const line of ['sonnet', 'opus'])
       assert.equal(requests[1].url, 'https://api.anthropic.com/v1/messages');
       assert.equal(requests[1].body.model, `claude-${line}-5-5`);
       assert.deepEqual(requests[1].body.thinking, { type: 'adaptive' });
+      assert.deepEqual(requests[1].body.output_config, { effort: 'medium' });
       assert.equal(requests[2].body.model, 'deepseek-flash');
       assert.deepEqual(requests[2].body.thinking, { type: 'enabled' });
       assert.equal(requests[2].body.reasoning_effort, 'high');

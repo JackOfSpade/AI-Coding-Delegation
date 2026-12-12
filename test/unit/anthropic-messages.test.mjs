@@ -51,6 +51,7 @@ test('Anthropic Messages provider translates the local transcript and normalizes
   assert.equal(request.body.model, 'claude-sonnet-5-5');
   assert.deepEqual(request.body.cache_control, { type: 'ephemeral' });
   assert.deepEqual(request.body.thinking, { type: 'adaptive' });
+  assert.deepEqual(request.body.output_config, { effort: 'medium' });
   assert.equal(request.body.max_tokens, 16_384);
   assert.deepEqual(request.body.system, [{ type: 'text', text: 'local-only worker' }]);
   assert.deepEqual(request.body.messages, [{ role: 'user', content: 'say hello' }]);

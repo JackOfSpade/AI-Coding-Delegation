@@ -256,7 +256,7 @@ function isTranscriptCorruption(body) {
 
 /** Anthropic Messages adapter normalized to Offload's provider event contract. */
 export class AnthropicMessagesProvider {
-  constructor({ baseUrl, apiKey, model, fetchImpl = globalThis.fetch, timeoutMs = 300_000, retries = 3 } = {}) {
+  constructor({ baseUrl, apiKey, model, fetchImpl = globalThis.fetch, timeoutMs = 300_000, retries = 3, reasoningEffort } = {}) {
     this.baseUrl = checkedBaseUrl(baseUrl);
     if (typeof apiKey !== 'string' || !apiKey) throw new TypeError('apiKey is required');
     if (!isAnthropicModel(model)) throw new TypeError('model must be a concrete Claude Sonnet or Opus model id');
@@ -269,6 +269,8 @@ export class AnthropicMessagesProvider {
     this.fetch = fetchImpl;
     this.timeoutMs = timeoutMs;
     this.retries = retries;
+    // An explicit job or profile effort; only 'high' is ever passed through.
+    this.reasoningEffort = reasoningEffort;
     // Thinking signatures are bound to the key that produced them. Keep only a
     // hash of endpoint+key, never the key itself.
     this.#keyScope = createHash('sha256').update(`offload-anthropic-thinking-scope:${this.baseUrl}\n${apiKey}`).digest('hex').slice(0, 16);
@@ -354,6 +356,9 @@ export class AnthropicMessagesProvider {
       throw new ProviderError('Offload model policy rejected Anthropic request', { kind: 'request' });
     if (!Number.isSafeInteger(max_tokens) || max_tokens < 1 || max_tokens > 131_072)
       throw new ProviderError('max_tokens is required for Anthropic requests');
+    // Sonnet and Opus 5 and later run workers at medium effort unless the job or
+    // profile asked for high. Sent explicitly because API defaults differ.
+    const effort = this.reasoningEffort ?? (/^claude-(?:sonnet|opus)-(?:[5-9]|[1-9][0-9])-/.test(requestModel) ? 'medium' : undefined);
     const build = () => {
       const wire = wireMessages(messages, this.#thinkingScope, this.#replayFloor);
       const choice = wireToolChoice(tool_choice);
@@ -363,6 +368,7 @@ export class AnthropicMessagesProvider {
         payload: {
           model: requestModel,
           thinking: { type: 'adaptive' },
+          ...(effort ? { output_config: { effort } } : {}),
           cache_control: { type: 'ephemeral' },
           max_tokens,
           stream: true,
