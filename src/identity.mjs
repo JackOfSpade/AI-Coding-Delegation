@@ -85,6 +85,7 @@ export const RUNTIME_CAPABILITIES = Object.freeze({
   preexistingTempDenied: true,
   testOutputSuggestion: true,
   baselineDiffRunnerTemplates: true,
+  baselineErrorCompare: true,
   pluginVersionRefresh: true,
   queuedRecoveryContinue: true,
   assertionRepairFromVerify: true,

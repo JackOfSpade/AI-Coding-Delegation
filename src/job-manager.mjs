@@ -126,6 +126,7 @@ import {
   environmentDominated,
   outputWasTruncated,
   repairDefectText,
+  verifierOutputExcerpt,
   singleRunEnvironmentDominated,
   sizeExpectedMs,
 } from './verify-baseline.mjs';
@@ -1010,6 +1011,18 @@ const safeVerifyBaseline = (value) => {
     fixed: baselineCount(value.fixed),
     newFailureCount: baselineCount(value.newFailureCount),
     newFailures: (Array.isArray(value.newFailures) ? value.newFailures : []).slice(0, 50).map((name) => text(name, 160)),
+    ...(Array.isArray(value.changedFailures) && value.changedFailures.length
+      ? {
+          changedFailureCount: baselineCount(value.changedFailureCount) || value.changedFailures.length,
+          changedFailures: value.changedFailures.slice(0, 50).map((item) => {
+            const side = (part) => ({
+              headline: redactText(text(part?.headline, 200)),
+              ...(part?.location ? { location: text(part.location, 300) } : {}),
+            });
+            return { name: text(item?.name, 160), before: side(item?.before), after: side(item?.after) };
+          }),
+        }
+      : {}),
     ...(value.status === 'inconclusive' && value.unparsedFailures && cleanUnparsed(value.unparsedFailures)
       ? { unparsedFailures: cleanUnparsed(value.unparsedFailures) }
       : {}),
@@ -3022,7 +3035,7 @@ export class JobManager {
             // before invoking a command that may have write access for normal
             // build/test scratch activity.
             if (workspace && job.mode !== 'report') {
-              job = await this.#refreshPluginVersion(job, workspace.path);
+              job = await this.#refreshPluginVersion(job, workspace);
               const workerAfter = workspace.snapshot({ pin: false });
               job = await this.store.update(id, { workerAfter });
               await this.#pinTrees(job, { before: job.before, workerAfter });
@@ -3093,7 +3106,7 @@ export class JobManager {
                 // at all) stopped on protocol, not on a judgement of its work:
                 // a passing server verifier finishes it like a finish would.
                 // Anything else keeps the diagnostic-only FAILED outcome.
-                job = await this.#refreshPluginVersion(job, workspace.path);
+                job = await this.#refreshPluginVersion(job, workspace);
                 workspaceAfter = await workspace.snapshot({ pin: false });
                 audited = await this.#classifyIsolatedWorkspace(job, workspace, workspaceAfter);
                 const promoteOnPass = recoverRetained
@@ -3143,7 +3156,7 @@ export class JobManager {
                 !audited.violations.length &&
                 audited.revertPaths.length
               ) {
-                job = await this.#refreshPluginVersion(job, workspace.path);
+                job = await this.#refreshPluginVersion(job, workspace);
                 workspaceAfter = await workspace.snapshot({ pin: false });
                 audited = await this.#classifyIsolatedWorkspace(job, workspace, workspaceAfter);
                 job = await this.store.update(id, { workerAfter: workspaceAfter });
@@ -3523,11 +3536,7 @@ export class JobManager {
                 // A baseline-diff failure names only the new failures: the
                 // snapshot's own failures are never repair targets.
                 const verifierText =
-                  repairDefectText(done.verify, MAX_REPAIR_ITEM - 32) ??
-                  String(done.verify?.result?.stderr || done.verify?.result?.stdout || 'test command failed').slice(
-                    0,
-                    MAX_REPAIR_ITEM - 32,
-                  );
+                  repairDefectText(done.verify, MAX_REPAIR_ITEM - 32) ?? verifierOutputExcerpt(done.verify?.result, MAX_REPAIR_ITEM - 32);
                 // Install the replacement only after this task deliberately
                 // relinquishes its map entry. The conditional unregister
                 // below cannot delete that replacement when this task exits.
@@ -3610,24 +3619,24 @@ export class JobManager {
   /** The sandbox every verifier run of a job receives; the baseline-diff run of the untouched snapshot reuses it with its own worktree. */
   /**
    * Rewrite the plugin content-version manifests in the job's worktree, before
-   * the pre-verifier snapshot, when the job owns them implicitly (see
-   * impliedPluginManifests) or explicitly alongside a plugin artifact. The
+   * the pre-verifier snapshot, when the job owns both (in its ownedPaths, or
+   * added by impliedPluginManifests) and changed a plugin artifact. The
    * repository's own script runs through the verifier Runner, under the same
    * sandbox and write scope as the testCommand, so it can touch nothing the
    * job could not. Advisory: any failure leaves the worktree to the verifier,
    * which then reports the stale version exactly as before.
    */
-  async #refreshPluginVersion(job, workspacePath) {
-    const implied = Array.isArray(job.impliedOwnedPaths) ? job.impliedOwnedPaths : [];
+  async #refreshPluginVersion(job, workspace) {
+    const workspacePath = workspace.path;
     if (
-      !implied.length ||
       job.mode === 'report' ||
       !workspacePath ||
       !job.testCommand ||
       job.sandboxMode === 'policy-only' ||
       typeof this.runner?.verify !== 'function' ||
       !PLUGIN_MANIFESTS.every((path) => matchesAny(path, job.ownedPaths || [])) ||
-      !existsSync(join(workspacePath, PLUGIN_VERSION_SCRIPT))
+      !existsSync(join(workspacePath, PLUGIN_VERSION_SCRIPT)) ||
+      !(await this.#changedPluginArtifact(job, workspace))
     )
       return job;
     let refresh;
@@ -3647,6 +3656,15 @@ export class JobManager {
     }
     await this.store.event(job.id, { type: 'plugin-version-refresh', ...refresh }).catch(() => {});
     return this.store.update(job.id, { pluginVersionRefresh: { ...refresh, round: job.rounds || 0 } });
+  }
+  /** Whether the worktree's diff so far touches the plugin; unknown counts as yes, since the refresh is idempotent. */
+  async #changedPluginArtifact(job, workspace) {
+    try {
+      const tree = await workspace.snapshot({ pin: false });
+      return diffTreeFiles(job.repoPath, job.before, tree).some((file) => file.path.startsWith('plugins/offload/'));
+    } catch {
+      return true;
+    }
   }
   async #verifierOptions(job, executionPath) {
     return {
@@ -3991,7 +4009,7 @@ export class JobManager {
       else {
         const resultRun = this.#parsedRun(verify, resultCollector, { testOutput: this.#effectiveTestOutput(job) });
         baselineRun = await this.#baselineRun(job, { timeoutSec });
-        let decision = compareFailureRuns({ baseline: baselineRun.run, result: resultRun });
+        let decision = compareFailureRuns({ baseline: baselineRun.run, result: resultRun, changedFiles: this.#changedPaths(job) });
         // Identical sandbox denials in two implausibly fast runs are not
         // evidence about the change, however cleanly they compare.
         const dominated = environmentDominated(decision, {
@@ -4023,6 +4041,7 @@ export class JobManager {
           phase: 'compare',
           status: decision.status,
           newFailureCount: baseline.newFailureCount,
+          ...(baseline.changedFailureCount ? { changedFailureCount: baseline.changedFailureCount } : {}),
           baselineMs: baselineRun.durationMs,
           resultMs: Number.isFinite(verify.result?.durationMs) ? verify.result.durationMs : 0,
         });
@@ -4155,8 +4174,14 @@ export class JobManager {
         const failing = usable ? [...parsed.failures.keys()] : [];
         if (changedTests && !failing.some((name) => failingTestChanged(name, changedTests))) {
           const snapshotRun = await this.#baselineRun(job, { timeoutSec: job.verifierTimeoutSec, testOutput: inferred });
-          const decision = compareFailureRuns({ baseline: snapshotRun.run, result: resultRun });
-          if (decision.status === 'compared' && decision.pass && !decision.regression && !decision.newFailures?.length) {
+          const decision = compareFailureRuns({ baseline: snapshotRun.run, result: resultRun, changedFiles: this.#changedPaths(job) });
+          if (
+            decision.status === 'compared' &&
+            decision.pass &&
+            !decision.regression &&
+            !decision.newFailures?.length &&
+            !decision.changedFailures?.length
+          ) {
             const baseline = describeBaseline(decision, {
               baseline: snapshotRun.run,
               result: resultRun,
@@ -4200,7 +4225,7 @@ export class JobManager {
       baselineEnvironment?.kind === environment.kind &&
       baselineEnvironment.specifier === environment.specifier &&
       baselineDecision?.status === 'compared' &&
-      baselineDecision.newFailures?.length
+      (baselineDecision.newFailures?.length || baselineDecision.changedFailures?.length)
     )
       environment = null;
     let environmentObservation;

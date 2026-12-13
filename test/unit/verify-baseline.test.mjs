@@ -552,6 +552,14 @@ test('repairDefectText targets only new failures and is bounded and sanitised', 
   const listing = text.split('\n\nResult output tail:')[0];
   assert.doesNotMatch(listing, /pre-existing failure A|pre-existing failure B/);
 
+  // A runner that prints failures on stdout must not be hidden by a warning on stderr.
+  const noisy = repairDefectText({
+    ...verify(),
+    result: { stderr: 'a warning\n', stdout: `${'a passing line\n'.repeat(1000)}✖ brand new failure\n` },
+  });
+  assert.match(noisy, /a warning/);
+  assert.ok(noisy.endsWith('✖ brand new failure\n') && noisy.length <= 3968, noisy.slice(-200));
+
   const flood = repairDefectText(
     verify({ newFailureCount: 200, newFailures: Array.from({ length: 50 }, (_, index) => `flood failure ${index} ${'x'.repeat(100)}`) }),
   );
@@ -1331,4 +1339,247 @@ test('a denied run that did not finish, was not sandboxed, or exited 0 is never 
       `not environment-dominated with ${JSON.stringify(overrides)}`,
     );
   }
+});
+
+import { customParsedRun } from '../../src/apply-verify.mjs';
+
+const specRun = (message, extra = '', frame = 'a.test.mjs:5:34') =>
+  runOf(`✖ one (1.2ms)
+ℹ tests 1
+ℹ pass 0
+ℹ fail 1
+✖ failing tests:
+
+test at a.test.mjs:5:3
+✖ one (1.2ms)
+  AssertionError [ERR_ASSERTION]: ${message}${extra}
+      at TestContext.<anonymous> (file:///w/${frame})
+`);
+
+test('node:test: the same name with a different message is a changed failure, not pre-existing', () => {
+  const decision = compareFailureRuns({ baseline: specRun('a is 3'), result: specRun('a is 4') });
+  assert.equal(decision.status, 'compared');
+  assert.equal(decision.pass, false);
+  assert.deepEqual(decision.newFailures, []);
+  assert.equal(decision.changedFailureCount, 1);
+  assert.equal(decision.changedFailures[0].name, 'one');
+  assert.match(decision.changedFailures[0].before.headline, /a is 3/);
+  assert.match(decision.changedFailures[0].after.headline, /a is 4/);
+});
+
+test('identical errors differing only in paths, durations, timestamps, hashes and stack frames stay pre-existing', () => {
+  const volatile = (n, path) =>
+    `took ${n}.5ms at 2024-01-0${n}T10:00:00.123Z id 3f2a9c1b7d4e${n}0 in /private/var/T/offload-worktree-ab${n}/workspace/${path} port localhost:${4000 + n}${n}000`;
+  const decision = compareFailureRuns({
+    baseline: specRun(volatile(1, 'x.js'), '', 'a.test.mjs:5:34'),
+    result: specRun(volatile(2, 'x.js'), '', 'zzz.mjs:99:1'),
+  });
+  assert.equal(decision.pass, true);
+  assert.equal(decision.preexisting, 1);
+  assert.equal(decision.changedFailures, undefined);
+});
+
+test('an assertion location moved counts only when its file was not changed by the job', () => {
+  const baseline = runOf(`✖ one (1ms)
+ℹ fail 1
+ℹ pass 0
+✖ failing tests:
+
+test at a.test.mjs:5:3
+✖ one (1ms)
+  Error: boom
+      at file:///w/a.test.mjs:5:3
+`);
+  const moved = runOf(`✖ one (1ms)
+ℹ fail 1
+ℹ pass 0
+✖ failing tests:
+
+test at a.test.mjs:9:3
+✖ one (1ms)
+  Error: boom
+      at file:///w/a.test.mjs:9:3
+`);
+  const unchanged = compareFailureRuns({ baseline, result: moved, changedFiles: ['src/other.js'] });
+  assert.equal(unchanged.pass, false);
+  assert.match(unchanged.changedFailures[0].before.location, /a\.test\.mjs:5:3$/);
+  assert.match(unchanged.changedFailures[0].after.location, /a\.test\.mjs:9:3$/);
+  assert.equal(compareFailureRuns({ baseline, result: moved, changedFiles: ['a.test.mjs'] }).pass, true);
+  assert.equal(compareFailureRuns({ baseline, result: moved }).pass, true);
+});
+
+test('TAP, jest, pytest, go and cargo failures with a different error are changed failures', () => {
+  const tap = (msg) => `TAP version 13
+not ok 1 - t
+  ---
+  error: '${msg}'
+  ...
+1..1
+# tests 1
+# pass 0
+# fail 1
+`;
+  const jest = (msg) => `FAIL a.test.js
+  ● s › t
+
+    expect(received).toBe(expected)
+
+    ${msg}
+
+Tests: 1 failed, 1 total
+`;
+  const pytest = (msg) => `=== FAILURES ===
+___ test_a ___
+E   ${msg}
+=== short test summary info ===
+FAILED t.py::test_a - ${msg}
+=== 1 failed in 0.10s ===
+`;
+  const go = (msg) => `--- FAIL: TestA (0.00s)
+    a_test.go:3: ${msg}
+FAIL
+FAIL pkg 0.01s
+`;
+  const cargo = (msg) => `running 1 test
+test a::t ... FAILED
+
+failures:
+
+---- a::t stdout ----
+thread 'a::t' panicked: ${msg}
+
+failures:
+    a::t
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored
+`;
+  for (const [label, make] of Object.entries({ tap, jest, pytest, go, cargo })) {
+    const same = compareFailureRuns({ baseline: runOf(make('left 1')), result: runOf(make('left 1')) });
+    assert.equal(same.pass, true, `${label} same error`);
+    const diff = compareFailureRuns({ baseline: runOf(make('left 1')), result: runOf(make('left 2')) });
+    assert.equal(diff.pass, false, `${label} different error`);
+    assert.ok(diff.changedFailureCount >= 1, label);
+  }
+});
+
+test('multiset: two failures sharing a name compare error by error', () => {
+  const two = (a, b) =>
+    runOf(`not ok 1 - dup
+  ---
+  error: '${a}'
+  ...
+not ok 2 - dup
+  ---
+  error: '${b}'
+  ...
+# pass 0
+# fail 2
+`);
+  assert.equal(compareFailureRuns({ baseline: two('x', 'y'), result: two('y', 'x') }).pass, true);
+  assert.equal(compareFailureRuns({ baseline: two('x', 'y'), result: two('x', 'z') }).pass, false);
+});
+
+test('a failure with no printed detail in either run falls back to name-only', () => {
+  const bare = (name) => runOf(`not ok 1 - ${name}\n# pass 0\n# fail 1\n`);
+  const decision = compareFailureRuns({
+    baseline: bare('t'),
+    result: runOf(`not ok 1 - t\n  ---\n  error: 'new'\n  ...\n# pass 0\n# fail 1\n`),
+  });
+  assert.equal(decision.pass, true);
+  assert.equal(compareFailureRuns({ baseline: bare('t'), result: bare('t') }).pass, true);
+});
+
+const CUSTOM = { failureLine: 'FAIL {file} :: {name}:', summaryLine: '[TEST RUNNER] {passed} passed, {failed} failed' };
+const customRun = (message, ws) => ({
+  code: 1,
+  sandboxed: true,
+  parsed: customParsedRun(
+    `FAIL board.js :: row stays: AssertionError [ERR_ASSERTION]: ${message}
++ actual - expected
+... Skipped lines
+
+  { a: 1 }
+
+    at file:///tmp/offload-worktree-${ws}/workspace/scripts/tests/board.js:661:18
+    at async run (file:///tmp/offload-worktree-${ws}/workspace/scripts/test-runner.js:890:25)
+PASS other :: fine
+[TEST RUNNER] 1 passed, 1 failed
+`,
+    CUSTOM,
+  ),
+});
+
+test('repo-testOutput: a different error under the same name fails, worktree paths alone do not', () => {
+  assert.equal(
+    compareFailureRuns({ baseline: customRun('every field stays', 'A1'), result: customRun('every field stays', 'B2') }).pass,
+    true,
+  );
+  const decision = compareFailureRuns({ baseline: customRun('every field stays', 'A1'), result: customRun('rows differ', 'B2') });
+  assert.equal(decision.pass, false);
+  assert.equal(decision.changedFailures[0].name, 'board.js :: row stays');
+  assert.match(decision.changedFailures[0].after.headline, /rows differ/);
+  assert.equal(decision.changedFailures[0].after.location, 'scripts/tests/board.js:661:18');
+});
+
+test('describeBaseline and repairDefectText carry changed failures with both errors', () => {
+  const baseline = customRun('every field stays', 'A1');
+  const result = customRun('rows differ \u001b[31mred\u0007', 'B2');
+  const decision = compareFailureRuns({ baseline, result });
+  const described = describeBaseline(decision, { baseline, result });
+  assert.equal(described.changedFailureCount, 1);
+  assert.equal(described.newFailureCount, 0);
+  assert.doesNotMatch(described.changedFailures[0].after.headline, /\u001b|\u0007/);
+  const text = repairDefectText({ baseline: described, result: { stderr: 'tail' } });
+  assert.match(text, /still failing, different error/);
+  assert.match(text, /- board\.js :: row stays\n {2}was: AssertionError \[ERR_ASSERTION\]: every field stays/);
+  assert.match(text, /\n {2}now: AssertionError \[ERR_ASSERTION\]: rows differ/);
+  assert.match(text, /do not edit the test, and say so in your concerns/);
+  assert.equal(repairDefectText({ baseline: { status: 'compared', newFailureCount: 0, preexisting: 1 } }), undefined);
+});
+
+const LONG_TEMPLATES = { failureLine: 'FAIL {file} :: {name}:', summaryLine: '[TEST RUNNER] {passed} passed, {failed} failed' };
+const LONG_NAME =
+  'board row stub: a trim pass keeps only a stub of hidden rows and the rest of this long test name goes on and on until it tombstones it';
+const longRun = (message, after = '') => ({
+  code: 1,
+  sandboxed: true,
+  parsed: customParsedRun(
+    `FAIL board.js :: ${LONG_NAME} AssertionError: ${message}\n${after}[TEST RUNNER] 0 passed, 1 failed\n`,
+    LONG_TEMPLATES,
+  ),
+});
+const compareLong = (a, b) => compareFailureRuns({ baseline: longRun(...a), result: longRun(...b) });
+
+test('errors differing only beyond 400 characters are reported as changed', () => {
+  const pad = 'x'.repeat(500);
+  const out = compareLong([`${pad} one`], [`${pad} two`]);
+  assert.equal(out.pass, false);
+  assert.equal(out.changedFailureCount, 1);
+  assert.equal(compareLong([`${pad} one`], [`${pad} one`]).pass, true);
+});
+
+test('was/now headlines show the error and differ', () => {
+  const pad = 'y'.repeat(300);
+  const out = compareLong([`${pad} alpha`], [`${pad} beta`]);
+  const [{ before, after }] = out.changedFailures;
+  assert.ok(before.headline.length <= 200 && after.headline.length <= 200);
+  assert.notEqual(before.headline, after.headline);
+  assert.ok(before.headline.includes('alpha'));
+  assert.ok(after.headline.includes('beta'));
+  const short = compareLong(['expected 1'], ['expected 2']);
+  assert.ok(short.changedFailures[0].before.headline.startsWith('AssertionError: expected 1'));
+});
+
+test('log lines after a custom runner stack trace do not change the failure', () => {
+  const log = (mb) => `    at Object.<anonymous> (board.js:5:3)\nsim: ${mb} MB\n`;
+  const out = compareLong(['boom', log('91')], ['boom', log('92')]);
+  assert.equal(out.pass, true);
+  assert.equal(compareLong(['boom', log('91')], ['bang', log('91')]).pass, false);
+});
+
+test('random temp-directory suffixes alone do not change the failure', () => {
+  const msg = (a, b) => `ENOENT /var/folders/x/T/offload-sandbox-${a}/fix-${b}/f`;
+  assert.equal(compareLong([msg('AAA', 'Ab3xZ9')], [msg('BBB', 'Qq81Lm')]).pass, true);
+  const web = (s) => `bad /srv/web-${s}/f`;
+  assert.equal(compareLong([web('server')], [web('client')]).pass, false);
 });

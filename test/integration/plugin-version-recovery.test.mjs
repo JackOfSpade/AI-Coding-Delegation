@@ -197,6 +197,43 @@ test('a job that owns only unrelated paths implies nothing, and one that already
   }
 });
 
+test('a job whose ownedPaths already cover the manifests is refreshed too, but only when it changed the plugin', async () => {
+  const h = await harness({
+    plugin: true,
+    worker: async (job) => {
+      if (job.task === 'edit the skill') return editSkill(job);
+      write(join(job.workspacePath, 'plugins/notes.md'), 'unrelated\n');
+      return { status: 'DONE', turns: 1, costUsd: 0.1 };
+    },
+    check: (command, options) => (options.cwd && command === REFRESH ? pluginCheck(command, options) : pass()),
+  });
+  try {
+    const run = async (task) => {
+      const started = await h.manager.start({ task, ownedPaths: ['plugins/**'], testCommand: CHECK, repoPath: h.repo });
+      assert.equal(started.impliedOwnedPaths, undefined);
+      return h.settle(started.jobId);
+    };
+    const unrelated = await run('add a note');
+    assert.equal(unrelated.status, 'DONE_VERIFIED', unrelated.report);
+    assert.equal(unrelated.pluginVersionRefresh, undefined);
+    assert.deepEqual(
+      h.counters.checks.map((call) => call.command),
+      [CHECK],
+    );
+    const done = await run('edit the skill');
+    assert.equal(done.status, 'DONE_VERIFIED', done.report);
+    assert.deepEqual(done.pluginVersionRefresh, { status: 'updated', round: 0 });
+    assert.deepEqual(
+      h.counters.checks.map((call) => call.command),
+      [CHECK, REFRESH, CHECK],
+    );
+    for (const manifest of MANIFESTS) assert.equal(readFileSync(join(h.repo, manifest), 'utf8'), FRESH);
+  } finally {
+    await h.manager.shutdown?.();
+    cleanup(h.repo);
+  }
+});
+
 test('a failing refresh is recorded and leaves the verifier to report the stale version', async () => {
   const h = await harness({
     plugin: true,

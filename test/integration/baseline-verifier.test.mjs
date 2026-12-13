@@ -334,6 +334,31 @@ test('a green baseline with a failing result is a regression the worker can repa
   }
 });
 
+test('long verifier output reaches the repair worker as its failing lines and tail, not its head', async () => {
+  let round = 0;
+  const noise = 'a passing line of runner output\n'.repeat(400);
+  const stdout = `${noise}a.ts(1,1): error TS2304: early\n${noise}a.ts(9,1): error TS2304: last\nBuild stopped.\n`;
+  const long = () => ({ command: 'verify', verdict: 'FAIL', result: { code: 1, sandbox: 'macos', stdout, stderr: 'a warning\n' } });
+  const h = await harness({
+    verify: (call) => {
+      if (!call.isResult) return spec([], 0);
+      round += 1;
+      return round === 1 ? long() : spec([], 0);
+    },
+  });
+  try {
+    const started = await start(h);
+    await h.m.wait(started.jobId, { timeoutSec: TIMEOUT_SEC });
+    const [defect] = h.workers[1].defects;
+    assert.match(defect, /^Verifier failed:\nstderr:\na warning/);
+    assert.match(defect, /Failing lines:\na\.ts\(1,1\): error TS2304: early\n/);
+    assert.ok(defect.endsWith('error TS2304: last\nBuild stopped.\n'), defect.slice(-200));
+    assert.ok(defect.length <= 4000, String(defect.length));
+  } finally {
+    h.finish();
+  }
+});
+
 test('a regression against a green baseline is recorded with its parsed names and never passes', async () => {
   const h = await harness({
     verify: (call) => (call.isResult ? spec(['now broken']) : spec([], 0)),
@@ -1945,6 +1970,61 @@ test('an unparseable baseline-diff comparison lists new and also-in-snapshot fai
     assert.ok(done.report.includes('  | ✗ shared one'), done.report);
     assert.match(done.report, /unparsed failure-shaped output lines not in the snapshot run output \(new\) \(not proven test names\):/);
     assert.match(done.report, /unparsed failure-shaped output lines also in the snapshot run output \(also in snapshot\)/);
+  } finally {
+    h.finish();
+  }
+});
+
+/** node:test spec output whose only failure is `old` with the given error. */
+const specWithError = (message) => ({
+  command: 'verify',
+  verdict: 'FAIL',
+  result: {
+    code: 1,
+    sandbox: 'macos',
+    durationMs: 7,
+    stdout: `✖ fix me (1ms)\nℹ tests 4\nℹ pass 3\nℹ fail 1\n\n✖ failing tests:\n\ntest at t.test.mjs:3:1\n✖ fix me (1ms)\n  AssertionError [ERR_ASSERTION]: ${message}\n      at TestContext.<anonymous> (file:///x/t.test.mjs:4:5)\n`,
+    stderr: '',
+  },
+});
+
+test('a test that still fails with a different error is a changed failure: not DONE_VERIFIED, reported and repaired by name', async () => {
+  const h = await harness({
+    verify: (call) => (call.isResult ? specWithError('now fails on field b') : specWithError('failed on field a')),
+  });
+  try {
+    const started = await start(h, { maxRepairRounds: 1 });
+    const done = await h.m.wait(started.jobId, { timeoutSec: TIMEOUT_SEC });
+    assert.equal(done.status, 'VERIFY_FAILED');
+    const job = await h.m.store.get(started.jobId);
+    assert.equal(job.verify.verdict, 'FAIL');
+    assert.equal(job.verify.baseline.status, 'compared');
+    assert.equal(job.verify.baseline.newFailureCount, 0);
+    assert.equal(job.verify.baseline.changedFailureCount, 1);
+    const [changed] = job.verify.baseline.changedFailures;
+    assert.equal(changed.name, 'fix me');
+    assert.match(changed.before.headline, /failed on field a/);
+    assert.match(changed.after.headline, /now fails on field b/);
+    assert.match(done.report, /still failing, different error: fix me/);
+    assert.match(done.report, /was: AssertionError \[ERR_ASSERTION\]: failed on field a/);
+    assert.match(done.report, /now: AssertionError \[ERR_ASSERTION\]: now fails on field b/);
+    assert.equal(h.workers.length, 2, 'the changed failure keeps ordinary repair eligibility');
+    const text = h.workers[1].defects[0];
+    assert.match(text, /still failing, different error/);
+    assert.match(text, /- fix me\n {2}was: AssertionError \[ERR_ASSERTION\]: failed on field a/);
+    assert.match(text, /\n {2}now: AssertionError \[ERR_ASSERTION\]: now fails on field b/);
+  } finally {
+    h.finish();
+  }
+});
+
+test('the same failure with only volatile text different still ends DONE_VERIFIED', async () => {
+  const h = await harness({
+    verify: (call) => specWithError(`took ${call.isResult ? 12 : 98}.4ms for ${call.isResult ? 'aaaa1111bbbb2222' : 'cccc3333dddd4444'}`),
+  });
+  try {
+    const started = await start(h);
+    assert.equal((await h.m.wait(started.jobId, { timeoutSec: TIMEOUT_SEC })).status, 'DONE_VERIFIED');
   } finally {
     h.finish();
   }

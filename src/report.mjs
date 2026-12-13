@@ -885,7 +885,15 @@ function baselineLines(baseline, lean) {
   const names = Array.isArray(baseline.newFailures) ? baseline.newFailures.slice(0, 50) : [];
   const shown = names.slice(0, lean ? 8 : names.length).map((name) => `  | ${scalar(name)}`);
   const hidden = Math.max(0, (Number.isFinite(baseline.newFailureCount) ? baseline.newFailureCount : names.length) - shown.length);
-  const list = [...shown, ...(hidden ? [`  | (+${scalar(hidden)} more)`] : [])];
+  const changed = Array.isArray(baseline.changedFailures) ? baseline.changedFailures.slice(0, lean ? 8 : 50) : [];
+  const place = (item) => `${scalar(item?.headline ?? '')}${item?.location ? ` (${scalar(item.location)})` : ''}`;
+  const changedList = changed.flatMap((item) => [
+    `  still failing, different error: ${scalar(item?.name ?? '')}`,
+    `    was: ${place(item?.before)}`,
+    `    now: ${place(item?.after)}`,
+  ]);
+  const changedCount = Number.isFinite(baseline.changedFailureCount) ? baseline.changedFailureCount : changed.length;
+  const list = [...shown, ...(hidden ? [`  | (+${scalar(hidden)} more)`] : []), ...changedList];
   if (baseline.status === 'compared' && baseline.regression)
     return [
       `baseline-diff: the untouched snapshot passed but the result failed (exit ${scalar(baseline.result?.code ?? '?')}) · ${scalar(baseline.newFailureCount ?? 0)} failing test(s) parsed`,
@@ -893,7 +901,7 @@ function baselineLines(baseline, lean) {
     ].join('\n');
   if (baseline.status === 'compared')
     return [
-      `baseline-diff: ${scalar(baseline.result?.failures ?? 0)} failing now vs ${scalar(baseline.baseline?.failures ?? 0)} in the untouched snapshot · ${scalar(baseline.newFailureCount ?? 0)} new, ${scalar(baseline.preexisting ?? 0)} pre-existing, ${scalar(baseline.fixed ?? 0)} fixed · snapshot run ${tenths(baseline.baseline?.durationMs)}, result run ${tenths(baseline.result?.durationMs)}`,
+      `baseline-diff: ${scalar(baseline.result?.failures ?? 0)} failing now vs ${scalar(baseline.baseline?.failures ?? 0)} in the untouched snapshot · ${scalar(baseline.newFailureCount ?? 0)} new${changedCount ? `, ${scalar(changedCount)} still failing, different error` : ''}, ${scalar(baseline.preexisting ?? 0)} pre-existing, ${scalar(baseline.fixed ?? 0)} fixed · snapshot run ${tenths(baseline.baseline?.durationMs)}, result run ${tenths(baseline.result?.durationMs)}`,
       ...list,
     ].join('\n');
   if (baseline.status === 'inconclusive' && baseline.reason === 'environment-dominated')

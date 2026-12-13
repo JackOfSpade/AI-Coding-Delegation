@@ -127,6 +127,7 @@ test('MCP lists exact tools, initializes, pings and dispatches', async () => {
     preexistingTempDenied: true,
     testOutputSuggestion: true,
     baselineDiffRunnerTemplates: true,
+    baselineErrorCompare: true,
     pluginVersionRefresh: true,
     queuedRecoveryContinue: true,
     assertionRepairFromVerify: true,

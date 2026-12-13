@@ -79,6 +79,139 @@ export const commandStopsEarly = (command) => typeof command === 'string' && STO
 
 const stripText = (value) => stripTerminalControls(value).replace(CONTROLS, '');
 
+// ---- Error signatures -------------------------------------------------------
+// A failure's identity is its name; its error is what the name alone cannot
+// tell: the same test failing on a different assertion is not "pre-existing".
+const MAX_SIG_LINES = 40;
+const MAX_LINE_CAP = 4096;
+const MAX_HEADLINE = 200;
+const VOLATILE = [
+  [/\b\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?/g, '<ts>'],
+  [/\b\d{4}-\d{2}-\d{2}\b/g, '<date>'],
+  [/\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/gi, '<uuid>'],
+  [/\b0x[0-9a-f]{6,}\b/gi, '<addr>'],
+  [/\b(?=[0-9a-f]*\d)(?=[0-9a-f]*[a-f])[0-9a-f]{8,}\b/gi, '<hash>'],
+  [/\bduration_ms:? ?\S+/g, 'duration_ms <t>'],
+  [/\b\d+(?:\.\d+)? ?(?:ms|µs|us|ns)\b/g, '<t>'],
+  [/\b\d+\.\d+ ?s\b/g, '<t>'],
+  [/(localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1?\]):\d+/g, '$1:<port>'],
+  [/\d{6,}/g, '<n>'],
+];
+const FRAME = /^at \S/;
+const CODE_FRAME = /^(?:> ?)?\d+ \|/;
+
+function pathScrubber(roots = []) {
+  const spellings = [...new Set(roots.filter((root) => typeof root === 'string' && root.length > 1))].sort((a, b) => b.length - a.length);
+  const rootPattern = spellings.length ? new RegExp(spellings.map(escapeRegExp).join('|'), 'g') : undefined;
+  return (text) => {
+    let value = String(text);
+    if (rootPattern) value = value.replace(rootPattern, '<ws>');
+    if (value.includes('offload-worktree-')) value = replaceWorktreePaths(value);
+    if (value.includes('offload-sandbox-')) value = value.replace(SANDBOX_DIR, 'offload-sandbox-<id>');
+    return value;
+  };
+}
+
+/** A fresh accumulator for one failure's printed error. */
+export const newErrorDetail = () => ({ lines: [], location: undefined, fallbackLocation: undefined });
+
+const frameLocation = (body) => {
+  const found = /([^\s()]+):(\d+):(\d+)\)?$/.exec(body.length > 600 ? body.slice(-600) : body);
+  if (!found || /(?:^|[\s(])node:|node_modules/.test(found[1]) || found[1].startsWith('node:')) return undefined;
+  return `${found[1]}:${found[2]}:${found[3]}`;
+};
+
+/** Add one detail line (trimmed, whitespace-collapsed) of a failure's output. */
+export function addErrorLine(detail, body) {
+  if (!detail || !body) return;
+  if (FRAME.test(body)) {
+    if (!detail.location) detail.location = frameLocation(body);
+    return;
+  }
+  if (CODE_FRAME.test(body) || body.startsWith('|')) return;
+  const located = /^(?:location|test at):? ?'?(\S+?:\d+:\d+)'?$/.exec(body);
+  if (located) {
+    if (!detail.fallbackLocation && !/node:|node_modules/.test(located[1])) detail.fallbackLocation = located[1];
+    return;
+  }
+  if (detail.lines.length < MAX_SIG_LINES) detail.lines.push(body.length > MAX_LINE_CAP ? body.slice(0, MAX_LINE_CAP) : body);
+}
+
+const ERROR_MARKER = /\b[A-Za-z]*(?:Error|Exception)\b/;
+// A mkdtemp-style random suffix, only inside temp / sandbox paths.
+const TEMP_SUFFIX = /(\/(?:tmp|T|var\/tmp)\/|offload-sandbox-<id>\/)([\w.]+-)[A-Za-z0-9]{6}(?=[/\s:'")\]]|$)/g;
+
+const headlineOf = (line) => {
+  const at = line.search(ERROR_MARKER);
+  return line.slice(at > 0 ? at : 0).slice(0, MAX_HEADLINE);
+};
+
+// The first line that differs between two signatures, windowed around the difference.
+function differingHeadlines(a, b) {
+  const left = a.lines ?? [];
+  const right = b.lines ?? [];
+  for (let i = 0; i < Math.max(left.length, right.length); i += 1) {
+    const x = left[i] ?? '';
+    const y = right[i] ?? '';
+    if (x === y) continue;
+    let p = 0;
+    while (p < x.length && p < y.length && x[p] === y[p]) p += 1;
+    const from = Math.max(0, p - 40);
+    const show = (value) => `${from > 0 ? '…' : ''}${value.slice(from, from + MAX_HEADLINE - 1)}`;
+    return [show(x), show(y)];
+  }
+  return [a.headline, b.headline];
+}
+
+/** The signature of a failure's error, or undefined when it printed none. */
+export function finishErrorDetail(detail, roots = []) {
+  if (!detail?.lines?.length) return undefined;
+  const scrub = pathScrubber(roots);
+  const lines = [];
+  for (const raw of detail.lines) {
+    let value = scrub(stripText(raw));
+    for (const [pattern, replacement] of VOLATILE) value = value.replace(pattern, replacement);
+    value = value.replace(TEMP_SUFFIX, '$1$2<rand>').replace(/\s+/g, ' ').trim();
+    if (value) lines.push(value);
+  }
+  if (!lines.length) return undefined;
+  const hash = createHash('sha256').update(lines.join('\n')).digest('hex').slice(0, 16);
+  const place = detail.location ?? detail.fallbackLocation;
+  const location = place
+    ? scrub(stripText(place))
+        .replace(/^file:\/\//, '')
+        .replace(/^<ws>\//, '')
+        .slice(0, 300)
+    : undefined;
+  const signature = { hash, headline: headlineOf(lines[0]), ...(location ? { location } : {}) };
+  // Not enumerable: kept only to show the first differing line of two errors.
+  Object.defineProperty(signature, 'lines', { value: lines, enumerable: false });
+  return signature;
+}
+
+const locationFile = (location) => /^(.*?):\d+:\d+$/.exec(location ?? '')?.[1];
+const touched = (file, changed) => changed.some((path) => file === path || file.endsWith(`/${path}`) || path.endsWith(`/${file}`));
+const sameError = (a, b, changed) => {
+  if (a.hash !== b.hash) return false;
+  if (!a.location || !b.location || !Array.isArray(changed)) return true;
+  const files = [locationFile(a.location), locationFile(b.location)];
+  if (files.some((file) => !file || touched(file, changed))) return true;
+  return a.location === b.location;
+};
+
+// Pair a name's result errors with its baseline errors as multisets; what
+// matches nothing is paired off, in order, as a changed error.
+function changedErrors(before, after, changed) {
+  const left = [...before];
+  const rest = [];
+  for (const item of after) {
+    const at = left.findIndex((other) => sameError(other, item, changed));
+    if (at >= 0) left.splice(at, 1);
+    else rest.push(item);
+  }
+  return rest.map((item, i) => ({ before: left[i], after: item })).filter((pair) => pair.before);
+}
+
 const MAX_FAILURE_LINES = 200;
 const MAX_FAILURE_LINE = 240;
 const FAILURE_LINE = /^(?:not ok\b|FAIL\b|FAILED\b|[✗✖×])/;
@@ -181,10 +314,21 @@ export function createFailureCollector({
     else stack.push({ indent, name: normalize(name) });
   };
 
+  // One entry per recorded failure (and per full-report section naming one by
+  // its leaf), carrying the error text printed under it.
+  const entries = [];
+  let lastEntry;
+  const newEntry = (fields) => {
+    if (entries.length >= MAX_BLOCKS) return undefined;
+    const entry = { d: newErrorDetail(), ...fields };
+    entries.push(entry);
+    return entry;
+  };
   const record = (name, format, bucket = 'main') => {
     const key = normalize(name);
     if (!key) return;
     formats.add(format);
+    lastEntry = newEntry({ name: key, bucket });
     const map = buckets[bucket];
     if (map.has(key)) map.set(key, map.get(key) + 1);
     else if (distinct >= maxDistinct) truncated = true;
@@ -212,18 +356,27 @@ export function createFailureCollector({
   // test's title, a later test's log, a tool-cache warning) says nothing about
   // a failure. `sameIndent` is for runners that print captured output flush;
   // `only` keeps just the lines that carry the error (pytest's `E ` lines).
-  const open = (state, indent, { preferred = false, sameIndent = false, tap = false, only } = {}) => {
-    state.block = { indent: sameIndent ? indent - 1 : indent, preferred, tap, only, record: undefined };
+  const open = (state, indent, { preferred = false, sameIndent = false, tap = false, only, leaf } = {}) => {
+    let entry = lastEntry;
+    if (leaf !== undefined) {
+      entry = newEntry({ leaf });
+      if (entry && state.testAt) entry.d.fallbackLocation = state.testAt;
+    }
+    lastEntry = undefined;
+    state.testAt = undefined;
+    state.block = { indent: sameIndent ? indent - 1 : indent, preferred, tap, only, record: undefined, entry };
   };
   const close = (state) => {
     state.block = undefined;
+    lastEntry = undefined;
   };
   const detail = (state, indent, body) => {
     const block = state.block;
     if (!block || indent <= block.indent) return;
+    if (block.only && !block.only.test(body)) return;
+    if (block.entry) addErrorLine(block.entry.d, body);
     // Source code frames (jest, vitest) and stack frames quote code, not the error.
     if (/^(?:> ?)?\d+ \|/.test(body) || body.startsWith('|') || /^at \S/.test(body)) return;
-    if (block.only && !block.only.test(body)) return;
     if (!block.record) {
       if (blocks.length >= MAX_BLOCKS) return;
       blocks.push((block.record = { preferred: block.preferred, denied: false, assertion: false, rollup: false }));
@@ -290,7 +443,7 @@ export function createFailureCollector({
           open(state, indent);
         }
         // Current node:test prints a failure's detail only here, under its leaf name.
-      } else if (match[1] === '✖') open(state, indent, { preferred: true });
+      } else if (match[1] === '✖') open(state, indent, { preferred: true, leaf: normalize(label.replace(DURATION, '')) });
       return true;
     }
     if (body.startsWith('ℹ ')) {
@@ -300,7 +453,12 @@ export function createFailureCollector({
       else if ((match = /^ℹ cancelled (\d+)$/.exec(body))) cancelled(Number(match[1]));
       return true;
     }
-    if (state.recap && /^test at \S/.test(body)) return (close(state), true);
+    if (state.recap && /^test at \S/.test(body)) {
+      close(state);
+      const place = body.slice(8).trim();
+      state.testAt = /node:|node_modules/.test(place) ? undefined : place;
+      return true;
+    }
 
     // TAP (node --test-reporter=tap and most TAP producers).
     if ((match = /^# Subtest: (.*)$/.exec(body))) {
@@ -403,7 +561,16 @@ export function createFailureCollector({
     // report; its `E ` lines carry the error the short summary cuts to fit.
     if (/^={3,} (?:FAILURES|ERRORS) ={3,}$/.test(body)) return (close(state), (state.pytestFailures = true));
     if (state.pytestFailures && /^_{3,} .+ _{3,}$/.test(body))
-      return (close(state), open(state, indent, { preferred: true, sameIndent: true, only: /^E / }), true);
+      return (
+        close(state),
+        open(state, indent, {
+          preferred: true,
+          sameIndent: true,
+          only: /^E /,
+          leaf: body.replace(/^_+ | _+$/g, '').replace(/^test session$/, ''),
+        }),
+        true
+      );
     if (/^(?:={3,}|_{3,})(?: |$)/.test(body)) {
       close(state);
       if (body.startsWith('=')) state.pytestFailures = false;
@@ -448,7 +615,8 @@ export function createFailureCollector({
     if (/^test \S+ \.\.\. (?:ok|ignored)\b/.test(body) || /^running \d+ tests?$/.test(body) || body === 'failures:')
       return (close(state), true);
     // A failing test's captured output is printed later, under its name.
-    if (/^---- \S+ stdout ----$/.test(body)) return (close(state), open(state, indent, { sameIndent: true }), true);
+    if (/^---- \S+ stdout ----$/.test(body))
+      return (close(state), open(state, indent, { sameIndent: true, leaf: /^---- (\S+) stdout ----$/.exec(body)[1] }), true);
     if ((match = /^test result: (?:ok|FAILED)\. (\d+) passed; (\d+) failed/.exec(body))) {
       close(state);
       summary('cargo', Number(match[2]));
@@ -528,7 +696,27 @@ export function createFailureCollector({
       const detail = buckets.jestDetail.size ? buckets.jestDetail : buckets.jestList;
       const failures = new Map();
       for (const map of [buckets.main, detail]) for (const [name, count] of map) failures.set(name, (failures.get(name) ?? 0) + count);
+      const chosen = new Set(['main', buckets.jestDetail.size ? 'jestDetail' : 'jestList']);
+      const named = entries.filter((entry) => entry.name !== undefined && chosen.has(entry.bucket));
+      const leafMatch = (name, leaf) =>
+        !!leaf &&
+        (name === leaf || name.endsWith(` > ${leaf}`) || name.endsWith(`::${leaf}`) || name.endsWith(`::${leaf.replace(/\./g, '::')}`));
+      for (const sect of entries.filter((entry) => entry.leaf !== undefined)) {
+        const target = named.find((entry) => !entry.taken && leafMatch(entry.name, sect.leaf));
+        if (!target) continue;
+        target.taken = true;
+        if (sect.d.lines.length) target.d = sect.d;
+      }
+      const grouped = new Map();
+      for (const entry of named) {
+        const list = grouped.get(entry.name) ?? [];
+        list.push(finishErrorDetail(entry.d, roots));
+        grouped.set(entry.name, list);
+      }
+      const details = new Map();
+      for (const [name, list] of grouped) if (list.length === failures.get(name) && list.every(Boolean)) details.set(name, list);
       return {
+        details,
         failures,
         total: [...failures.values()].reduce((sum, count) => sum + count, 0),
         distinct: failures.size,
@@ -551,6 +739,7 @@ export function createFailureCollector({
 const parsedOf = (run) =>
   run?.parsed ?? {
     failures: new Map(),
+    details: new Map(),
     total: 0,
     distinct: 0,
     truncated: false,
@@ -581,7 +770,7 @@ const unparsedEvidence = (base, res) => {
  * The returned `pass` is true only for a `compared` decision with no new
  * failures; an `inconclusive` decision is never a pass.
  */
-export function compareFailureRuns({ baseline, result } = {}) {
+export function compareFailureRuns({ baseline, result, changedFiles } = {}) {
   if (result?.code === 0 && !result.timedOut && !result.cancelled) return { status: 'skipped', reason: 'result-passed', pass: false };
   if (result?.cancelled) return inconclusive('result-cancelled');
   if (result?.timedOut) return inconclusive('result-timed-out');
@@ -613,6 +802,35 @@ export function compareFailureRuns({ baseline, result } = {}) {
     if (count > before) newFailures.push(name);
   }
   for (const [name, count] of base.failures) fixed += Math.max(0, count - (res.failures.get(name) ?? 0));
+  // Same name, different error: still failing, but not the failure the snapshot had.
+  const changedFailures = [];
+  const changed = Array.isArray(changedFiles) ? changedFiles.filter((path) => typeof path === 'string') : undefined;
+  for (const [name, count] of res.failures) {
+    if (count > (base.failures.get(name) ?? 0)) continue;
+    const after = res.details?.get(name);
+    const before = base.details?.get(name);
+    if (!after || !before || after.length !== count || before.length !== count) continue;
+    for (const pair of changedErrors(before, after, changed)) {
+      let [was, now] = [pair.before.headline, pair.after.headline];
+      if (was === now && pair.before.hash !== pair.after.hash) [was, now] = differingHeadlines(pair.before, pair.after);
+      changedFailures.push({
+        name,
+        before: { headline: was, ...(pair.before.location ? { location: pair.before.location } : {}) },
+        after: { headline: now, ...(pair.after.location ? { location: pair.after.location } : {}) },
+      });
+    }
+  }
+  if (changedFailures.length) {
+    return {
+      status: 'compared',
+      pass: false,
+      newFailures,
+      preexisting: Math.max(0, preexisting - changedFailures.length),
+      fixed,
+      changedFailures,
+      changedFailureCount: changedFailures.length,
+    };
+  }
   if (!newFailures.length) {
     // A result run that stopped early never executed the rest (the worker's new
     // tests may be among them); with a new failure named it still fails, but it
@@ -756,6 +974,13 @@ export function describeBaseline(decision, { baseline, result, baselineMs, resul
   const base = parsedOf(baseline);
   const res = parsedOf(result);
   const newFailures = (decision.newFailures ?? []).slice(0, MAX_REPORTED_NAMES).map(cleanName);
+  const side = (item) => ({
+    headline: redactText(clean(item?.headline, MAX_HEADLINE)).replace(/\s+/g, ' ').trim(),
+    ...(item?.location ? { location: clean(item.location, 300).replace(/\s+/g, ' ').trim() } : {}),
+  });
+  const changedFailures = (Array.isArray(decision.changedFailures) ? decision.changedFailures : [])
+    .slice(0, MAX_REPORTED_NAMES)
+    .map((item) => ({ name: cleanName(item?.name), before: side(item?.before), after: side(item?.after) }));
   return {
     mode: 'baseline-diff',
     status: decision.status,
@@ -794,6 +1019,7 @@ export function describeBaseline(decision, { baseline, result, baselineMs, resul
     fixed: finiteCount(decision.fixed),
     newFailureCount: (decision.newFailures ?? []).length,
     newFailures,
+    ...(changedFailures.length ? { changedFailureCount: finiteCount(decision.changedFailureCount), changedFailures } : {}),
     ...(decision.status === 'inconclusive' && decision.unparsedFailures
       ? { unparsedFailures: cleanUnparsed(decision.unparsedFailures) }
       : {}),
@@ -809,11 +1035,23 @@ export function describeBaseline(decision, { baseline, result, baselineMs, resul
  */
 export function repairDefectText(verify, limit = 3968) {
   const baseline = verify?.baseline;
-  if (baseline?.status !== 'compared' || !(baseline.newFailureCount > 0)) return undefined;
+  const changedCount = Array.isArray(baseline?.changedFailures) ? baseline.changedFailures.length : 0;
+  if (baseline?.status !== 'compared' || !(baseline.newFailureCount > 0 || changedCount > 0)) return undefined;
   const names = (baseline.newFailures ?? []).map((name) => `- ${cleanName(name)}`);
-  const head = `${baseline.newFailureCount} new test failure(s) compared with the untouched snapshot; ${baseline.preexisting} pre-existing failure(s) are expected: do not fix or touch them.`;
+  const place = (item) => `${clean(item?.headline, 140)}${item?.location ? ` (${clean(item.location, 80)})` : ''}`;
+  const changedBlock = baseline.changedFailures?.length
+    ? [
+        `${changedCount} test(s) still failing, different error than on the untouched snapshot (same name, so not pre-existing):`,
+        ...baseline.changedFailures
+          .slice(0, 5)
+          .flatMap((item) => [`- ${cleanName(item.name).slice(0, 100)}`, `  was: ${place(item.before)}`, `  now: ${place(item.after)}`]),
+        'If the task asked you to fix these tests, or your change caused the difference, finish the fix. Otherwise do not edit the test, and say so in your concerns.',
+      ].join('\n')
+    : '';
+  const head = `${baseline.newFailureCount > 0 ? `${baseline.newFailureCount} new test failure(s) compared with the untouched snapshot; ` : ''}${baseline.preexisting} pre-existing failure(s) are expected: do not fix or touch them.`;
   const kept = [];
-  let used = head.length + 1;
+  let used = head.length + 1 + changedBlock.length + 1;
+  if (!(baseline.newFailureCount > 0)) names.length = 0;
   for (const name of names) {
     // Leave room for the "(+K more)" line.
     if (used + name.length + 1 > limit - 40) break;
@@ -821,11 +1059,60 @@ export function repairDefectText(verify, limit = 3968) {
     used += name.length + 1;
   }
   const more = baseline.newFailureCount - kept.length;
-  const list = [head, ...kept, ...(more > 0 ? [`(+${more} more)`] : [])].join('\n');
-  const output = clean(verify?.result?.stderr || verify?.result?.stdout || '', 100_000);
+  const list = [
+    head,
+    ...kept,
+    ...(more > 0 && baseline.newFailureCount > 0 ? [`(+${more} more)`] : []),
+    ...(changedBlock ? [changedBlock] : []),
+  ].join('\n');
+  const hasOutput = !!(verify?.result?.stderr || verify?.result?.stdout);
   const room = limit - list.length - 24;
-  const tail = room > 200 ? `\n\nResult output tail:\n${output.slice(-room)}` : '';
-  return `${list}${output ? tail : ''}`.slice(0, limit);
+  const tail = hasOutput && room > 200 ? `\n\nResult output tail:\n${verifierOutputExcerpt(verify.result, room)}` : '';
+  return `${list}${tail}`.slice(0, limit);
+}
+
+// Lines that say what failed: runner verdict marks, thrown errors and compiler diagnostics.
+const EXCERPT_FAILURE_LINE = /^\s*(?:not ok\b|FAIL(?:ED)?\b|[✗✖×●]|[A-Za-z]*Error\b|error\b)|\berror TS\d+|:\d+:\d+:? error\b/;
+
+/** At most `limit` characters of one stream: the failing lines the tail would miss, then the tail. */
+function excerptStream(text, limit) {
+  if (text.length <= limit) return text;
+  const headLimit = Math.floor(limit / 3);
+  // Everything from here on is inside the tail whatever the failing lines take.
+  const cut = text.length - (limit - headLimit - 40);
+  const seen = new Set();
+  let used = 0;
+  // The last failures printed are kept first: they sit nearest the summary.
+  for (const line of text.slice(0, cut).split('\n').reverse()) {
+    if (!EXCERPT_FAILURE_LINE.test(line)) continue;
+    const shaped = line.trimEnd().slice(0, MAX_FAILURE_LINE);
+    if (seen.has(shaped)) continue;
+    if (used + shaped.length + 1 > headLimit) break;
+    seen.add(shaped);
+    used += shaped.length + 1;
+  }
+  const head = seen.size ? `Failing lines:\n${[...seen].reverse().join('\n')}\n\n` : '';
+  const label = 'Output tail:\n';
+  return `${head}${label}${text.slice(-(limit - head.length - label.length))}`;
+}
+
+/**
+ * Raw-output repair text for a failed verifier. Runners print their failures at
+ * the END, and on either stream, so keep the failing lines and the tail of both,
+ * never the head alone.
+ */
+export function verifierOutputExcerpt(result, limit = 3968) {
+  const streams = ['stderr', 'stdout']
+    .map((name) => ({ name, text: stripText(String(result?.[name] ?? '')) }))
+    .filter((stream) => stream.text.trim());
+  if (!streams.length) return 'test command failed';
+  if (streams.length === 1) return excerptStream(streams[0].text, limit);
+  const room = limit - 'stderr:\n\nstdout:\n'.length;
+  // A short stream leaves its unused share to the long one.
+  const [short, long] = [...streams].sort((a, b) => a.text.length - b.text.length);
+  short.room = Math.min(short.text.length, Math.floor(room / 2));
+  long.room = room - short.room;
+  return streams.map((stream) => `${stream.name}:\n${excerptStream(stream.text, stream.room)}`).join('\n');
 }
 
 /** True when retained verifier text was cut by the runner's head+tail capture. */

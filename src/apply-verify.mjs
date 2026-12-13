@@ -1,5 +1,5 @@
 import { redactText, stripTerminalControls } from './redact.mjs';
-import { createFailureCollector } from './verify-baseline.mjs';
+import { createFailureCollector, newErrorDetail, addErrorLine, finishErrorDetail } from './verify-baseline.mjs';
 
 /**
  * Pure helpers for `offload_apply`'s `applyThenVerify`: the primary names a
@@ -197,6 +197,8 @@ function matchTemplateLine(line, tokens) {
       captures[key] = Number(value);
     } else captures[key] = value;
   }
+  // What follows the template on the same line (a failure's error text).
+  captures.rest_ = line.slice(pos);
   return captures;
 }
 
@@ -208,6 +210,8 @@ function matchTemplateLine(line, tokens) {
  */
 export function parseCustomTestOutput(text, testOutput) {
   const out = { failures: [], summaryPassed: 0, summaryFailed: 0, summaries: 0, truncated: false };
+  // Not enumerable: the error text is for the baseline comparison only.
+  Object.defineProperty(out, 'details', { value: [], enumerable: false });
   const failureTokens = parseTemplate(testOutput?.failureLine);
   const summaryTokens = parseTemplate(testOutput?.summaryLine);
   if (!failureTokens || !summaryTokens) return out;
@@ -216,6 +220,8 @@ export function parseCustomTestOutput(text, testOutput) {
     input = input.slice(0, CUSTOM_MAX_SCAN_CHARS);
     out.truncated = true;
   }
+  let current;
+  let sawFrame = false;
   for (const rawLine of input.split('\n')) {
     let line = rawLine.length > CUSTOM_MAX_LINE_CHARS ? rawLine.slice(0, CUSTOM_MAX_LINE_CHARS) : rawLine;
     if (line.endsWith('\r')) line = line.slice(0, -1);
@@ -223,10 +229,24 @@ export function parseCustomTestOutput(text, testOutput) {
     const failure = matchTemplateLine(line, failureTokens);
     if (failure && failure.name !== undefined) {
       out.failures.push(failure.file !== undefined ? `${failure.file} :: ${failure.name}` : failure.name);
+      current = newErrorDetail();
+      sawFrame = false;
+      out.details.push(current);
+      addErrorLine(current, failure.rest_.replace(/\s+/g, ' ').trim());
       continue;
     }
     const summary = matchTemplateLine(line, summaryTokens);
+    if (!summary || summary.passed === undefined || summary.failed === undefined) {
+      // Everything up to the next failure, summary or PASS line is the current failure's error.
+      const body = line.replace(/\s+/g, ' ').trim();
+      const isFrame = body.startsWith('at ') && body.length > 3 && body[3] !== ' ';
+      if (isFrame) sawFrame = true;
+      if (current && (body.startsWith('PASS') || body.startsWith('FAIL'))) current = undefined;
+      else if (current && sawFrame && body && !isFrame) current = undefined;
+      else if (current) addErrorLine(current, body);
+    }
     if (summary && summary.passed !== undefined && summary.failed !== undefined) {
+      current = undefined;
       out.summaries += 1;
       out.summaryPassed += summary.passed;
       out.summaryFailed += summary.failed;
@@ -242,8 +262,16 @@ export function parseCustomTestOutput(text, testOutput) {
 export function customParsedRun(text, testOutput) {
   const parsed = parseCustomTestOutput(text, testOutput);
   const failures = new Map();
-  for (const name of parsed.failures) failures.set(name, (failures.get(name) ?? 0) + 1);
-  return {
+  const grouped = new Map();
+  parsed.failures.forEach((name, index) => {
+    failures.set(name, (failures.get(name) ?? 0) + 1);
+    const list = grouped.get(name) ?? [];
+    list.push(finishErrorDetail(parsed.details[index]));
+    grouped.set(name, list);
+  });
+  const details = new Map();
+  for (const [name, list] of grouped) if (list.every(Boolean)) details.set(name, list);
+  const run = {
     failures,
     total: parsed.failures.length,
     distinct: failures.size,
@@ -256,6 +284,9 @@ export function customParsedRun(text, testOutput) {
     detailedFailures: 0,
     deniedFailures: 0,
   };
+  // Not enumerable: the error signatures are for the baseline comparison only.
+  Object.defineProperty(run, 'details', { value: details, enumerable: false });
+  return run;
 }
 
 const SUGGEST_MARKERS = ['not ok', 'FAILED', 'FAIL', '✗', '✖', '×'];

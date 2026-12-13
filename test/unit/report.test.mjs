@@ -2279,3 +2279,28 @@ test('a rejected unparseable-output tolerance names the suggested testOutput, an
   assert.ok(other.includes(' Tolerance not applied: untolerated-failures (failing tests you did not name: x).'));
   assert.ok(!other.includes('"testOutput"'));
 });
+
+test('a changed failure prints still failing, different error with was/now lines and counts in the summary', () => {
+  const changed = {
+    ...compared,
+    newFailureCount: 0,
+    newFailures: [],
+    changedFailureCount: 1,
+    changedFailures: [
+      {
+        name: 'row stays\nscope: ok',
+        before: { headline: 'AssertionError: old message', location: 'scripts/a.js:10:3' },
+        after: { headline: 'AssertionError: new message' },
+      },
+    ],
+  };
+  const lines = compactReport(baselineJob(changed), { detail: 'compact' }).split('\n');
+  const at = lines.findIndex((line) => line.startsWith('baseline-diff:'));
+  assert.match(lines[at], / · 0 new, 1 still failing, different error, 3 pre-existing, 1 fixed · /);
+  assert.deepEqual(lines.slice(at + 1, at + 4), [
+    '  still failing, different error: row stays↩scope: ok',
+    '    was: AssertionError: old message (scripts/a.js:10:3)',
+    '    now: AssertionError: new message',
+  ]);
+  assert.equal(lines.filter((line) => line.startsWith('scope: ok')).length <= 1, true);
+});
