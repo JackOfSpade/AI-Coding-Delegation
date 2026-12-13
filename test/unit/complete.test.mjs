@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
 import { spawn } from 'node:child_process';
-import { mkdirSync, readFileSync, readdirSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { Readable } from 'node:stream';
 import {
@@ -511,10 +511,40 @@ test('concurrent calls under a cap reserve their worst case so the cap cannot be
   });
   try {
     const results = await Promise.all([0, 1, 2].map(() => complete(request({ maxTokens: 100_000 }), h.options)));
-    assert.equal(results.filter((result) => result.ok).length, 1);
-    assert.equal(results.filter((result) => result.error?.code === 'budget_cap').length, 2);
+    assert.deepEqual(results.map((result) => (result.ok ? 'ok' : result.error.code)).sort(), ['budget_cap', 'budget_cap', 'ok']);
   } finally {
     h.done();
+  }
+});
+
+test('a reservation rename that is briefly refused is retried, and other failures are not', async () => {
+  const dir = tempDir('offload-reservation-');
+  const path = join(dir, 'one.json');
+  const refusing = (code, times) => {
+    let calls = 0;
+    const renameFile = async (from, to) => {
+      calls += 1;
+      if (calls <= times) throw Object.assign(new Error(code), { code });
+      renameSync(from, to);
+    };
+    return { renameFile, calls: () => calls };
+  };
+  try {
+    const brief = refusing('EPERM', 2);
+    await __test.writeReservation(dir, path, { usd: 1 }, brief.renameFile);
+    assert.equal(brief.calls(), 3);
+    assert.deepEqual(JSON.parse(readFileSync(path, 'utf8')), { usd: 1 });
+
+    const permanent = refusing('EPERM', Infinity);
+    await assert.rejects(__test.writeReservation(dir, path, { usd: 2 }, permanent.renameFile), { code: 'EPERM' });
+    assert.equal(permanent.calls(), 10);
+
+    const other = refusing('ENOSPC', Infinity);
+    await assert.rejects(__test.writeReservation(dir, path, { usd: 3 }, other.renameFile), { code: 'ENOSPC' });
+    assert.equal(other.calls(), 1);
+    assert.deepEqual(readdirSync(dir), ['one.json']);
+  } finally {
+    cleanup(dir);
   }
 });
 

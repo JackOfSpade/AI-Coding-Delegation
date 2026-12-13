@@ -567,11 +567,27 @@ async function readJsonFile(path) {
   }
 }
 
+// Windows refuses a rename onto a file that another call is still reading or has just
+// removed. The handle closes within moments, so these are worth a few more tries.
+const RENAME_RETRY_CODES = new Set(['EPERM', 'EACCES', 'EBUSY']);
+const RENAME_ATTEMPTS = 10;
+
 /** Write via a temporary name and rename, so a reader never sees a partial reservation. */
-async function writeReservation(dir, path, entry) {
+async function writeReservation(dir, path, entry, renameFile = rename) {
   const temporary = join(dir, `.tmp-${process.pid}-${randomUUID()}`);
   await writeFile(temporary, JSON.stringify(entry), { mode: 0o600 });
-  await rename(temporary, path);
+  for (let attempt = 1; ; attempt++) {
+    try {
+      await renameFile(temporary, path);
+      return;
+    } catch (error) {
+      if (attempt >= RENAME_ATTEMPTS || !RENAME_RETRY_CODES.has(error?.code)) {
+        await rm(temporary, { force: true }).catch(() => {});
+        throw error;
+      }
+      await pause(Math.min(100, 5 * 2 ** (attempt - 1)));
+    }
+  }
 }
 
 /** Sum other live reservations for one caller, removing ones left by dead or expired calls. */
@@ -593,11 +609,12 @@ async function otherReservations(dir, caller, self) {
     if (!plainObject(entry)) {
       // A temporary or unreadable file: removed once it is clearly abandoned.
       const info = await stat(path).catch(() => undefined);
-      if (info && now - info.mtimeMs > RESERVATION_GRACE_MS) await rm(path, { force: true });
+      if (info && now - info.mtimeMs > RESERVATION_GRACE_MS) await rm(path, { force: true }).catch(() => {});
       continue;
     }
     if (!processAlive(entry.pid) || !(entry.expiresAt > now)) {
-      await rm(path, { force: true });
+      // Best effort: another call may be removing or reading it right now.
+      await rm(path, { force: true }).catch(() => {});
       continue;
     }
     if (entry.caller !== caller || !Number.isFinite(entry.usd)) continue;
@@ -1415,4 +1432,5 @@ export const __test = {
     modelListings.clear();
   },
   capPaths,
+  writeReservation,
 };
