@@ -2136,8 +2136,8 @@ function mustRunAdvice(value, finding) {
   if (!finding.testName || !skip || skip.testName !== finding.testName) return head;
   if (skip.command) return `${head}; skip only the failing test "${finding.testName}": \`${skip.command}\``;
   return `${head}; no per-test filter for this runner: ${
-    value?.customRunner
-      ? `verifierMode "baseline-diff" cannot parse a custom runner, so plan to apply with offload_apply + applyThenVerifyTolerate [${JSON.stringify(finding.testName)}] / verifiedBy`
+    value?.customRunner && !hasTemplates(value)
+      ? `verifierMode "baseline-diff" cannot parse a custom runner without testOutput templates, so plan to apply with offload_apply + applyThenVerifyTolerate [${JSON.stringify(finding.testName)}] / verifiedBy`
       : `start with verifierMode "baseline-diff" (the start snapshot shares the failure, so it is tolerated), or plan to apply with offload_apply + applyThenVerifyTolerate [${JSON.stringify(finding.testName)}] / verifiedBy`
   }; acceptVerifierBlockers alone only pays for a run that will end VERIFY_ENV_FAILED`;
 }
@@ -2239,6 +2239,9 @@ const narrowingLine = (value) =>
         ? `verifier suggestion: drop ${(value.drop ?? []).join(', ') || 'the files above'} from testCommand by hand (${value.narrowing})`
         : undefined;
 
+// baseline-diff can name a custom runner's failures with repository or inferred testOutput templates.
+const hasTemplates = (value) => Boolean(value?.repoTestOutput || value?.testOutputSuggestion);
+
 /** The narrowest alternative when a custom runner blocks and baseline-diff cannot parse it. */
 function customRunnerAlternative(value) {
   if (value?.suggestedTestCommand)
@@ -2272,7 +2275,14 @@ function testOutputSuggestionLine(value) {
   if (!suggestion.failureLine || !suggestion.summaryLine) return undefined;
   const failureLine = JSON.stringify(suggestion.failureLine.slice(0, 200));
   const summaryLine = JSON.stringify(suggestion.summaryLine.slice(0, 200));
+  if (suggestion.applied === true)
+    return `verifier preflight: ${value.customRunner || 'the custom runner'} prints output Offload cannot parse and .offload.json sets no testOutput; verifierMode "baseline-diff" applied testOutput templates inferred from the runner source to both verifier runs: failureLine ${failureLine}, summaryLine ${summaryLine} (add them as "testOutput" to .offload.json to make them explicit)`;
   return `verifier preflight: ${value.customRunner || 'the custom runner'} prints output Offload cannot parse and .offload.json sets no testOutput; add "testOutput": {"failureLine": ${failureLine}, "summaryLine": ${summaryLine}} (inferred from the runner source; review before use) to .offload.json before starting so the pre-existing comparison and applyThenVerifyTolerate can name its failures`;
+}
+
+/** The refusal for a baseline-diff start whose comparison would end INCONCLUSIVE (unparseable-output). */
+export function baselineUnparseableMessage(runner) {
+  return `verifier preflight refused the start: verifierMode "baseline-diff" with the custom runner ${runner} would end INCONCLUSIVE (unparseable-output): its output is not a format Offload parses, .offload.json sets no testOutput and no templates could be inferred from its source. Add "testOutput" (failureLine, summaryLine) to .offload.json, use the standard verifier mode, or pass acceptVerifierBlockers: true to start anyway (useful when the start snapshot passes, since the exit status then suffices).`;
 }
 
 /** The refusal `offload_start` raises for blocking findings, before any job exists. */
@@ -2301,8 +2311,8 @@ export function verifierBlockingMessage(value) {
               value.testNameExclusion?.command
                 ? `; skip only the failing test: \`${value.testNameExclusion.command}\``
                 : value.testNameExclusion
-                  ? value.customRunner
-                    ? '; no per-test filter for this runner: apply with applyThenVerifyTolerate / verifiedBy (baseline-diff cannot parse a custom runner)'
+                  ? value.customRunner && !hasTemplates(value)
+                    ? '; no per-test filter for this runner: apply with applyThenVerifyTolerate / verifiedBy (baseline-diff cannot parse a custom runner without testOutput templates)'
                     : '; no per-test filter for this runner: start with verifierMode "baseline-diff", or apply with applyThenVerifyTolerate / verifiedBy'
                   : ''
             }`,
@@ -2310,7 +2320,11 @@ export function verifierBlockingMessage(value) {
         : []),
       narrowingLine(value),
       value?.customRunner
-        ? `verifier preflight: ${value.customRunner} is a custom runner; baseline-diff can compare only node:test/TAP/jest/vitest/pytest/go/cargo output, so verifierMode "baseline-diff" is not an alternative here; ${customRunnerAlternative(value)}`
+        ? `verifier preflight: ${value.customRunner} is a custom runner; ${
+            hasTemplates(value)
+              ? `verifierMode "baseline-diff" can compare it using ${value.repoTestOutput ? 'the .offload.json testOutput' : 'templates inferred from the runner source'}; otherwise `
+              : 'baseline-diff can compare only node:test/TAP/jest/vitest/pytest/go/cargo output, so verifierMode "baseline-diff" is not an alternative here; '
+          }${customRunnerAlternative(value)}`
         : undefined,
       testOutputSuggestionLine(value),
       value?.mustRunBlockers && psSuitesOnly(value)
@@ -2365,6 +2379,7 @@ export function verifierPreflightLines(value, { lean = false } = {}) {
     ),
     narrowingLine(value),
     testOutputSuggestionLine(value),
+    typeof value.baselineDiffNote === 'string' ? `verifier warning: ${value.baselineDiffNote}` : undefined,
     ...(Number.isInteger(value.mustRunBlockers) && value.mustRunBlockers && !psSuitesOnly(value)
       ? [
           `verifier preflight: ${value.mustRunBlockers} blocker(s) are in files the job owns (ownedPaths), so testCommand must keep running them${
@@ -2377,8 +2392,8 @@ export function verifierPreflightLines(value, { lean = false } = {}) {
           value.testNameExclusion.command
             ? `verifier exclusion: skip only "${value.testNameExclusion.testName}": \`${value.testNameExclusion.command}\` (static rewrite; review before use)`
             : `verifier exclusion: no per-test filter for this runner to skip "${value.testNameExclusion.testName}"; ${
-                value.customRunner
-                  ? 'baseline-diff cannot parse a custom runner, so plan to apply with applyThenVerifyTolerate'
+                value.customRunner && !hasTemplates(value)
+                  ? 'baseline-diff cannot parse a custom runner without testOutput templates, so plan to apply with applyThenVerifyTolerate'
                   : 'start with verifierMode "baseline-diff" or plan to apply with applyThenVerifyTolerate'
               } [${JSON.stringify(value.testNameExclusion.testName)}] / verifiedBy`,
         ]
@@ -2461,9 +2476,11 @@ export function compactVerifierPreflight(value) {
             failureLine: value.testOutputSuggestion.failureLine.slice(0, 200),
             summaryLine: value.testOutputSuggestion.summaryLine.slice(0, 200),
             inferred: 'runner-source',
+            ...(value.testOutputSuggestion.applied === true ? { applied: true } : {}),
           },
         }
       : {}),
+    ...(typeof value.baselineDiffNote === 'string' ? { baselineDiffNote: value.baselineDiffNote.slice(0, 400) } : {}),
     scannedFiles: value.scannedFiles ?? 0,
     limited: value.limited === true,
     counts: {

@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { StringDecoder } from 'node:string_decoder';
 import { TOOL_CACHE } from './verify-env.mjs';
-import { stripTerminalControls } from './redact.mjs';
+import { redactText, stripTerminalControls } from './redact.mjs';
 import { escapeRegExp } from './glob.mjs';
 import { OUTPUT_TRUNCATED_PREFIX } from './sandbox.mjs';
 
@@ -78,6 +78,22 @@ const STOP_FLAG = /(?:^|\s)(?:-{1,2}(?:test\.)?failfast|--bail)(?:=(?!false\b|0\
 export const commandStopsEarly = (command) => typeof command === 'string' && STOP_FLAG.test(command);
 
 const stripText = (value) => stripTerminalControls(value).replace(CONTROLS, '');
+
+const MAX_FAILURE_LINES = 200;
+const MAX_FAILURE_LINE = 240;
+const FAILURE_LINE = /^(?:not ok\b|FAIL\b|FAILED\b|[✗✖×])/;
+// One failure-shaped output line reduced to what is stable across runs.
+const failureLineKey = (value) =>
+  redactText(
+    String(value)
+      .replace(TAP_DIRECTIVES, '')
+      .replace(DURATION, '')
+      .replace(/\b\d+(?:\.\d+)? ?ms\b/g, '<t>')
+      .replace(/\bduration_ms:? ?\S+/g, 'duration_ms <t>'),
+  )
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, MAX_FAILURE_LINE);
 
 // Replace each `<anything>/offload-worktree-<id>/workspace` token with `<ws>`.
 // Walking back from each match keeps this linear: a lazy `\S*?` prefix is
@@ -234,6 +250,8 @@ export function createFailureCollector({
     pytestFailures: false,
   });
   const states = { stdout: newState(), stderr: newState() };
+  // Best-effort failure-shaped lines, kept as evidence when the comparison cannot be made.
+  const failureLines = new Set();
 
   function line(state, raw) {
     const text = stripText(raw.endsWith('\r') ? raw.slice(0, -1) : raw);
@@ -243,6 +261,10 @@ export function createFailureCollector({
     const indent = /^\s*/.exec(text)[0].length;
     const body = text.slice(indent).replace(/\s+/g, ' ').trimEnd();
     if (!body) return;
+    if (FAILURE_LINE.test(body) && failureLines.size < MAX_FAILURE_LINES) {
+      const shaped = failureLineKey(normalize(body));
+      if (shaped) failureLines.add(shaped);
+    }
     // A line no runner pattern claims belongs to the failure being printed, if any.
     if (!entry(state, indent, body)) detail(state, indent, body);
   }
@@ -519,6 +541,7 @@ export function createFailureCollector({
         summaryPassed,
         summaryCancelled,
         bytes,
+        failureLines: [...failureLines],
         ...blockStats(),
       };
     },
@@ -539,6 +562,18 @@ const parsedOf = (run) =>
     deniedFailures: 0,
   };
 const inconclusive = (reason, extra = {}) => ({ status: 'inconclusive', reason, pass: false, ...extra });
+// Evidence only: failure-shaped lines of the result run, split by presence in the snapshot run's output.
+const unparsedEvidence = (base, res) => {
+  const lines = Array.isArray(res.failureLines) ? res.failureLines : [];
+  if (!lines.length) return {};
+  const comparable = base.bytes > 0;
+  const known = new Set(Array.isArray(base.failureLines) ? base.failureLines : []);
+  return {
+    unparsedFailures: comparable
+      ? { comparable: true, new: lines.filter((l) => !known.has(l)), shared: lines.filter((l) => known.has(l)) }
+      : { comparable: false, new: [], shared: [], notComparable: lines },
+  };
+};
 
 /**
  * Compare a result run with the baseline run of the untouched snapshot. Each
@@ -563,11 +598,11 @@ export function compareFailureRuns({ baseline, result } = {}) {
   // A run killed by a signal (or one whose summary never printed) can hide
   // failures that would have been reported later; fewer failing names is not
   // evidence of fewer failures.
-  if (result?.signal || (res.format !== 'none' && !res.complete)) return inconclusive('incomplete-output');
+  if (result?.signal || (res.format !== 'none' && !res.complete)) return inconclusive('incomplete-output', unparsedEvidence(base, res));
   // A snapshot run that stopped early lists only the failures it reached, so a
   // name it lacks is not proven new.
   if (base.stoppedEarly) return inconclusive('stopped-early');
-  if (base.distinct === 0 || res.distinct === 0) return inconclusive('unparseable-output');
+  if (base.distinct === 0 || res.distinct === 0) return inconclusive('unparseable-output', unparsedEvidence(base, res));
 
   const newFailures = [];
   let preexisting = 0;
@@ -703,6 +738,19 @@ const cleanName = (value) =>
     .trim()
     .slice(0, MAX_NAME);
 
+/** Bounded copy of the unparsed failure-shaped lines. */
+export function cleanUnparsed(value) {
+  if (!value || typeof value !== 'object') return undefined;
+  const list = (items) =>
+    (Array.isArray(items) ? items : [])
+      .slice(0, 50)
+      .map((item) => clean(item, MAX_FAILURE_LINE).replace(/\s+/g, ' ').trim())
+      .filter(Boolean);
+  const out = { comparable: value.comparable !== false, new: list(value.new), shared: list(value.shared) };
+  if (value.comparable === false) out.notComparable = list(value.notComparable);
+  return out;
+}
+
 /** Bounded, public summary of one comparison; this is what the job record stores. */
 export function describeBaseline(decision, { baseline, result, baselineMs, resultMs, cached = false } = {}) {
   const base = parsedOf(baseline);
@@ -746,6 +794,9 @@ export function describeBaseline(decision, { baseline, result, baselineMs, resul
     fixed: finiteCount(decision.fixed),
     newFailureCount: (decision.newFailures ?? []).length,
     newFailures,
+    ...(decision.status === 'inconclusive' && decision.unparsedFailures
+      ? { unparsedFailures: cleanUnparsed(decision.unparsedFailures) }
+      : {}),
     ...(decision.regression ? { regression: true } : {}),
     ...(decision.expectedMs ? { expectedMs: finiteCount(decision.expectedMs) } : {}),
   };

@@ -9,6 +9,7 @@ import { JobManager, validateJobRequest } from '../../src/job-manager.mjs';
 import { createCore, gitPatchApplier, gitSnapshots } from '../../src/core.mjs';
 import { Runner } from '../../src/runner.mjs';
 import { installedSkillHealth } from '../../src/skill-health.mjs';
+import { verifierPreflightLines } from '../../src/verifier-preflight.mjs';
 import { sandboxAvailable } from '../../src/sandbox.mjs';
 import { createIsolatedWorktree, openIsolatedWorktree, cleanupIsolatedWorktree } from '../../src/worktree.mjs';
 import { cleanup, git, makeRepo, write } from '../unit/helpers.mjs';
@@ -1792,6 +1793,158 @@ test('standard mode: the incident runner with a repo testOutput and no sandbox d
     assert.equal(job.verifyEnvironment.kind, 'preexisting-unchanged');
     assert.equal(job.verifyEnvironment.cause, undefined);
     assert.deepEqual(job.verifyEnvironment.tolerate, INCIDENT_NAMES);
+  } finally {
+    h.finish();
+  }
+});
+
+// baseline-diff with a custom runner: templates inferred from its source, a refusal when nothing can parse it.
+const DENIED_TMP = "Error: EPERM: operation not permitted, mkdir '/tmp/fixture'";
+const runnerOutput = (names, passed = 3) => ({
+  command: 'verify',
+  verdict: 'FAIL',
+  result: {
+    code: 1,
+    sandbox: 'macos',
+    durationMs: 7,
+    stdout: `${names.map((name) => `FAIL a.js :: ${name}:\n  ${DENIED_TMP}`).join('\n')}\n[TEST RUNNER] ${passed} passed, ${names.length} failed\n`,
+    stderr: '',
+  },
+});
+const baselineRunnerRequest = (extra = {}) => ({
+  task: 'baseline runner job',
+  ownedPaths: ['src/**'],
+  testCommand: RUNNER_COMMAND,
+  verifierMode: 'baseline-diff',
+  maxRepairRounds: 1,
+  ...extra,
+});
+const plainRunnerRepo = (source = "console.log('plain');\n") => {
+  const repo = makeRepo();
+  write(join(repo, 'scripts/plain-runner.js'), source);
+  return repo;
+};
+const PLAIN_COMMAND = 'node scripts/plain-runner.js';
+
+test('baseline-diff with an inferable custom runner applies the templates to both runs and names the new failure', async () => {
+  const h = await harness({
+    repo: runnerRepo(),
+    verify: (call) => (call.isResult ? runnerOutput(['shared A', 'shared B', 'brand new']) : runnerOutput(['shared A', 'shared B'])),
+  });
+  try {
+    const started = await h.m.start({ ...baselineRunnerRequest(), repoPath: h.repo });
+    assert.deepEqual(started.verifierPreflight.testOutputSuggestion, { ...INCIDENT_TEMPLATES, inferred: 'runner-source', applied: true });
+    await h.m.wait(started.jobId, { timeoutSec: TIMEOUT_SEC });
+    const job = await h.m.store.get(started.jobId);
+    const lines = verifierPreflightLines(job.verifierPreflight).join('\n');
+    assert.ok(lines.includes('applied testOutput templates inferred from the runner source to both verifier runs'), lines);
+    assert.equal(lines.includes('baseline-diff cannot parse'), false);
+    assert.equal(job.verifierPreflight.testOutputSuggestion.applied, true);
+    assert.equal(job.verify.baseline.status, 'compared');
+    assert.deepEqual(job.verify.baseline.newFailures, ['a.js :: brand new']);
+    assert.equal(job.verify.baseline.preexisting, 2);
+    assert.equal(job.verify.baseline.newFailureCount, 1);
+    assert.equal(job.verify.baseline.baseline.failures, 2);
+    assert.equal(job.verify.verdict, 'FAIL');
+    // The temp denials the snapshot shares do not turn a new failure into VERIFY_ENV_FAILED.
+    assert.equal(job.status, 'VERIFY_FAILED');
+  } finally {
+    h.finish();
+  }
+});
+
+test('baseline-diff with a repo testOutput keeps using it and adds no runner-source suggestion', async () => {
+  const h = await harness({
+    repo: runnerRepo(INCIDENT_TEMPLATES),
+    verify: (call) => (call.isResult ? runnerOutput(['shared A', 'brand new']) : runnerOutput(['shared A'])),
+  });
+  try {
+    const started = await h.m.start({ ...baselineRunnerRequest(), repoPath: h.repo });
+    assert.equal(started.verifierPreflight.testOutputSuggestion, undefined);
+    assert.equal(
+      verifierPreflightLines((await h.m.store.get(started.jobId)).verifierPreflight)
+        .join('\n')
+        .includes('cannot parse'),
+      false,
+    );
+    await h.m.wait(started.jobId, { timeoutSec: TIMEOUT_SEC });
+    const job = await h.m.store.get(started.jobId);
+    assert.equal(job.verify.baseline.status, 'compared');
+    assert.deepEqual(job.verify.baseline.newFailures, ['a.js :: brand new']);
+  } finally {
+    h.finish();
+  }
+});
+
+test('baseline-diff refuses an unparseable, unowned runner before a job exists, and acceptVerifierBlockers overrides with a warning', async () => {
+  const h = await harness({ repo: plainRunnerRepo(), verify: () => unparseable(1) });
+  try {
+    const request = baselineRunnerRequest({ testCommand: PLAIN_COMMAND, repoPath: h.repo });
+    await assert.rejects(
+      () => h.m.start(request, { launch: false }),
+      (error) => {
+        assert.match(error.message, /would end INCONCLUSIVE \(unparseable-output\)/);
+        assert.match(error.message, /acceptVerifierBlockers: true/);
+        assert.match(error.message, /"testOutput"/);
+        return true;
+      },
+    );
+    assert.equal((await h.m.store.list({ limit: 100 })).length, 0, 'no job was created');
+    const accepted = await h.m.start({ ...request, acceptVerifierBlockers: true }, { launch: false });
+    assert.equal(accepted.verifierPreflight.blockersAccepted, true);
+    assert.match(accepted.verifierPreflight.baselineDiffNote, /baseline-diff will be inconclusive/);
+    await h.m.cancel(accepted.jobId);
+  } finally {
+    h.finish();
+  }
+});
+
+test('baseline-diff does not refuse an owned runner or one that mentions a parseable format, but warns', async () => {
+  for (const [source, extra] of [
+    ["console.log('plain');\n", { ownedPaths: ['src/**', 'scripts/plain-runner.js'] }],
+    ["// runs node:test under the hood\nconsole.log('plain');\n", {}],
+  ]) {
+    const h = await harness({ repo: plainRunnerRepo(source), verify: () => unparseable(1) });
+    try {
+      const started = await h.m.start(baselineRunnerRequest({ testCommand: PLAIN_COMMAND, repoPath: h.repo, ...extra }), { launch: false });
+      assert.equal(started.verifierPreflight.blockersAccepted, undefined);
+      assert.match(started.verifierPreflight.baselineDiffNote, /baseline-diff may be inconclusive/);
+      await h.m.cancel(started.jobId);
+    } finally {
+      h.finish();
+    }
+  }
+});
+
+test('an unparseable baseline-diff comparison lists new and also-in-snapshot failure lines in the record and report', async () => {
+  const h = await harness({
+    repo: plainRunnerRepo(),
+    verify: (call) => ({
+      command: 'verify',
+      verdict: 'FAIL',
+      result: {
+        code: 1,
+        sandbox: 'macos',
+        durationMs: 7,
+        stdout: call.isResult ? '✗ shared one (4ms)\n✗ brand new one\n' : '✗ shared one (9ms)\n',
+        stderr: '',
+      },
+    }),
+  });
+  try {
+    const started = await h.m.start(
+      baselineRunnerRequest({ testCommand: PLAIN_COMMAND, repoPath: h.repo, acceptVerifierBlockers: true, maxRepairRounds: 0 }),
+    );
+    const done = await h.m.wait(started.jobId, { timeoutSec: TIMEOUT_SEC });
+    const job = await h.m.store.get(started.jobId);
+    assert.equal(job.verify.baseline.status, 'inconclusive');
+    assert.equal(job.verify.baseline.reason, 'unparseable-output');
+    assert.equal(job.verify.verdict, 'FAIL');
+    assert.deepEqual(job.verify.baseline.unparsedFailures, { comparable: true, new: ['✗ brand new one'], shared: ['✗ shared one'] });
+    assert.ok(done.report.includes('  | ✗ brand new one'), done.report);
+    assert.ok(done.report.includes('  | ✗ shared one'), done.report);
+    assert.match(done.report, /unparsed failure-shaped output lines not in the snapshot run output \(new\) \(not proven test names\):/);
+    assert.match(done.report, /unparsed failure-shaped output lines also in the snapshot run output \(also in snapshot\)/);
   } finally {
     h.finish();
   }

@@ -54,7 +54,13 @@ import { impliedPluginManifests, PLUGIN_MANIFESTS, PLUGIN_VERSION_SCRIPT, repair
 import { LARGE_REPORT_READ_CHARS, briefBoundsReportSize, outputCapView, reportOutputWarning, safeOutputCap } from './output-cap.mjs';
 import { MAX_PATH_LENGTH, revertPathsProblem, safeRevertPath, safeRevertPaths } from './revert-paths.mjs';
 import { scratchFiles } from './scratch-audit.mjs';
-import { compactVerifierPreflight, narrowTestCommand, preflightVerifier, verifierBlockingMessage } from './verifier-preflight.mjs';
+import {
+  baselineUnparseableMessage,
+  compactVerifierPreflight,
+  narrowTestCommand,
+  preflightVerifier,
+  verifierBlockingMessage,
+} from './verifier-preflight.mjs';
 import {
   expectedVerifierMs,
   sessionVerifierFailures,
@@ -116,6 +122,7 @@ import {
   compareFailureRuns,
   createFailureCollector,
   describeBaseline,
+  cleanUnparsed,
   environmentDominated,
   outputWasTruncated,
   repairDefectText,
@@ -1003,6 +1010,9 @@ const safeVerifyBaseline = (value) => {
     fixed: baselineCount(value.fixed),
     newFailureCount: baselineCount(value.newFailureCount),
     newFailures: (Array.isArray(value.newFailures) ? value.newFailures : []).slice(0, 50).map((name) => text(name, 160)),
+    ...(value.status === 'inconclusive' && value.unparsedFailures && cleanUnparsed(value.unparsedFailures)
+      ? { unparsedFailures: cleanUnparsed(value.unparsedFailures) }
+      : {}),
     ...(value.regression === true ? { regression: true } : {}),
     ...(baselineCount(value.expectedMs) ? { expectedMs: baselineCount(value.expectedMs) } : {}),
   };
@@ -2106,9 +2116,24 @@ export class JobManager {
       // A custom runner whose output Offload cannot parse and no repository
       // testOutput: offer templates read from the runner's own source, on the
       // refused start and the accepted one alike.
-      if (verifierPreflight?.customRunner && verifierPreflight.blocking?.length) {
+      if (verifierPreflight?.customRunner && this.#repoTestOutput({ repoPath })) verifierPreflight.repoTestOutput = true;
+      else if (verifierPreflight?.customRunner && (verifierPreflight.blocking?.length || input.verifierMode === 'baseline-diff')) {
         const inferred = this.#runnerSourceSuggestion(repoPath, verifierPreflight.customRunner);
-        if (inferred) verifierPreflight.testOutputSuggestion = { ...inferred, inferred: 'runner-source' };
+        if (inferred)
+          verifierPreflight.testOutputSuggestion = {
+            ...inferred,
+            inferred: 'runner-source',
+            ...(input.verifierMode === 'baseline-diff' ? { applied: true } : {}),
+          };
+        else if (input.verifierMode === 'baseline-diff') {
+          // No templates: the comparison cannot name failures. Refuse only a
+          // runner whose file is readable, not owned, and shows no parseable format.
+          const evidence = this.#runnerFormatEvidence(repoPath, verifierPreflight, input.ownedPaths);
+          if (evidence.refuse && input.acceptVerifierBlockers !== true)
+            throw new Error(baselineUnparseableMessage(verifierPreflight.customRunner));
+          if (evidence.refuse) verifierPreflight.blockersAccepted = true;
+          verifierPreflight.baselineDiffNote = `baseline-diff ${evidence.refuse ? 'will' : 'may'} be inconclusive (unparseable-output) for ${verifierPreflight.customRunner}: no testOutput templates could be inferred; the verdict then rests on exit status`;
+        }
       }
       // A write the sandbox is certain to deny ends the job VERIFY_ENV_FAILED
       // only after the worker has spent its budget, so refuse before any job
@@ -3686,7 +3711,7 @@ export class JobManager {
       cancelled: result.cancelled === true,
       sandboxed: verifierUsedMacosSandbox(verify),
       truncated: custom ? truncated || outputWasTruncated(result.stdout) || outputWasTruncated(result.stderr) : truncated,
-      parsed: custom ?? builtin,
+      parsed: custom ? { ...custom, failureLines: builtin.failureLines, bytes: builtin.bytes } : builtin,
     };
   }
   /** Templates a custom runner's JS source suggests when the repository sets no testOutput; undefined on any doubt. */
@@ -3708,6 +3733,47 @@ export class JobManager {
       return cleanTestOutputSuggestion(suggested);
     } catch {
       return undefined;
+    }
+  }
+  /** The applied runner-source templates a baseline-diff start recorded on the job, if any. */
+  #appliedTestOutput(job) {
+    const suggestion = job?.verifierPreflight?.testOutputSuggestion;
+    if (suggestion?.applied === true && job.verifierMode === 'baseline-diff') {
+      const cleaned = cleanTestOutputSuggestion(suggestion);
+      if (cleaned) return { failureLine: cleaned.failureLine, summaryLine: cleaned.summaryLine };
+    }
+    return undefined;
+  }
+  /** Repository templates, else the applied inferred ones. */
+  #effectiveTestOutput(job) {
+    return this.#repoTestOutput(job) ?? this.#appliedTestOutput(job);
+  }
+  /** Whether a baseline-diff start for this custom runner is certain to be unparseable: readable, unowned, no format evidence. */
+  #runnerFormatEvidence(repoPath, preflight, ownedPaths = []) {
+    const none = { refuse: false };
+    try {
+      const root = realpathSync.native ? realpathSync.native(repoPath) : realpathSync(repoPath);
+      const runner = preflight.customRunner;
+      if (matchesAny(runner, ownedPaths)) return none;
+      const formats = /node:test|--test\b|TAP version|\bnot ok\b|\bjest\b|\bvitest\b|\bpytest\b|go test|cargo test/;
+      const files = [runner, ...(Array.isArray(preflight.resolvedFiles) ? preflight.resolvedFiles.slice(0, 40) : [])];
+      let readable = false;
+      for (const [index, name] of files.entries()) {
+        try {
+          const file = realpathSync.native ? realpathSync.native(join(repoPath, name)) : realpathSync(join(repoPath, name));
+          const rel = relative(root, file);
+          if (!rel || rel.startsWith('..') || isAbsolute(rel)) continue;
+          const stat = statSync(file);
+          if (!stat.isFile() || stat.size > 512 * 1024) continue;
+          if (index === 0) readable = true;
+          if (formats.test(readFileSync(file, 'utf8'))) return none;
+        } catch {
+          // An unreadable scanned file gives no evidence either way.
+        }
+      }
+      return { refuse: readable };
+    } catch {
+      return none;
     }
   }
   /** The repository's `.offload.json` testOutput templates, read like Core's applyThenVerify does; undefined when none or unreadable. */
@@ -3765,7 +3831,7 @@ export class JobManager {
         timeoutSec,
         onOutput: collector.push,
       });
-      const run = this.#parsedRun(verify, collector, { testOutput: testOutput ?? this.#repoTestOutput(job) });
+      const run = this.#parsedRun(verify, collector, { testOutput: testOutput ?? this.#effectiveTestOutput(job) });
       const environment =
         verify.verdict !== 'PASS' && run.sandboxed
           ? classifyVerifierEnvironment(verify, { workspacePath: workspace.path, writeScope: writeScope(job) })
@@ -3923,7 +3989,7 @@ export class JobManager {
                 : undefined;
       if (reason) verify = { ...verify, baseline: skipped(reason) };
       else {
-        const resultRun = this.#parsedRun(verify, resultCollector, { testOutput: this.#repoTestOutput(job) });
+        const resultRun = this.#parsedRun(verify, resultCollector, { testOutput: this.#effectiveTestOutput(job) });
         baselineRun = await this.#baselineRun(job, { timeoutSec });
         let decision = compareFailureRuns({ baseline: baselineRun.run, result: resultRun });
         // Identical sandbox denials in two implausibly fast runs are not
@@ -5131,6 +5197,13 @@ export class JobManager {
     job = await this.#settleOrphanedApplyVerify(job, { callerRuns: true });
     // No repository templates reached Core, but the job's own classification
     // inferred them from its runner output: tolerance reads the same way.
+    if (plan?.tolerate && !plan.testOutput) {
+      const applied = this.#appliedTestOutput(job);
+      if (applied) {
+        plan.testOutput = applied;
+        plan.testOutputSource = 'inferred';
+      }
+    }
     if (plan?.tolerate && !plan.testOutput) {
       const stored = safeVerifyEnvironment(job.verifyEnvironment);
       if (

@@ -673,3 +673,14 @@ test('publicApplyVerify keeps the inferred-testOutput tolerance format and drops
   assert.equal(publicApplyVerify({ outcome: 'PASSED', toleranceFormat: 'repo-testOutput' }).toleranceFormat, 'repo-testOutput');
   assert.equal(publicApplyVerify({ outcome: 'PASSED', toleranceFormat: 'made-up' }).toleranceFormat, undefined);
 });
+
+test('suggestTestOutputFromSource reads a summary literal padded with newline escapes, not one split by them', () => {
+  const failure = 'console.error(`FAIL ${file} :: ${test.name}:`, error.message);\n';
+  const padded = `${failure}console.log(\`\\n[TEST RUNNER] \${passed} passed, \${failed} failed\\n\`);\n`;
+  assert.deepEqual(suggestTestOutputFromSource(padded), {
+    failureLine: 'FAIL {file} :: {name}:',
+    summaryLine: '[TEST RUNNER] {passed} passed, {failed} failed',
+  });
+  const split = `${failure}console.log(\`[TEST RUNNER] \${passed} passed,\\n\${failed} failed\`);\n`;
+  assert.equal(suggestTestOutputFromSource(split), undefined);
+});

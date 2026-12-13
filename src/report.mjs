@@ -860,6 +860,26 @@ function durationWarningLines(warnings) {
     )
     .join('\n');
 }
+/** Failure-shaped output lines of an inconclusive comparison: unparsed evidence, not proven test names. */
+function unparsedLines(value, lean) {
+  if (!value || typeof value !== 'object') return [];
+  const group = (label, items) => {
+    const all = (Array.isArray(items) ? items : []).slice(0, 50);
+    if (!all.length) return [];
+    const shown = all.slice(0, lean ? 8 : all.length);
+    return [
+      `unparsed failure-shaped output lines ${label} (not proven test names):`,
+      ...shown.map((line) => `  | ${scalar(line)}`),
+      ...(all.length > shown.length ? [`  | (+${scalar(all.length - shown.length)} more)`] : []),
+    ];
+  };
+  if (value.comparable === false)
+    return group('from the result run (not comparable: the untouched snapshot run produced no usable output)', value.notComparable);
+  return [
+    ...group('not in the snapshot run output (new)', value.new),
+    ...group('also in the snapshot run output (also in snapshot)', value.shared),
+  ];
+}
 /** Nested, single-line names: a failing test's name is untrusted text and must not forge a report field. */
 function baselineLines(baseline, lean) {
   const names = Array.isArray(baseline.newFailures) ? baseline.newFailures.slice(0, 50) : [];
@@ -879,7 +899,10 @@ function baselineLines(baseline, lean) {
   if (baseline.status === 'inconclusive' && baseline.reason === 'environment-dominated')
     return `baseline-diff: INCONCLUSIVE (environment-dominated) - ${scalar(baseline.result?.failures ?? 0)} failing now vs ${scalar(baseline.baseline?.failures ?? 0)} in the untouched snapshot, ${scalar(baseline.result?.passed ?? 0)} passing · sandbox denials in ${scalar(baseline.result?.deniedFailures ?? 0)} of ${scalar(baseline.result?.detailedFailures ?? 0)} failure detail(s) now, ${scalar(baseline.baseline?.deniedFailures ?? 0)} of ${scalar(baseline.baseline?.detailedFailures ?? 0)} in the snapshot · snapshot run ${tenths(baseline.baseline?.durationMs)}, result run ${tenths(baseline.result?.durationMs)}, expected at least ${tenths(baseline.expectedMs)} for the tested files - treated as an environment failure; no repair round was spent. ${BASELINE_HINTS['environment-dominated']}`;
   if (baseline.status === 'inconclusive')
-    return `baseline-diff: INCONCLUSIVE (${scalar(baseline.reason || 'unknown')}) - treated as a failure; no repair round was spent. ${BASELINE_HINTS[baseline.reason] || ''}`.trimEnd();
+    return [
+      `baseline-diff: INCONCLUSIVE (${scalar(baseline.reason || 'unknown')}) - treated as a failure; no repair round was spent. ${BASELINE_HINTS[baseline.reason] || ''}`.trimEnd(),
+      ...unparsedLines(baseline.unparsedFailures, lean),
+    ].join('\n');
   if (baseline.status === 'skipped' && baseline.reason === 'result-timed-out')
     return `baseline-diff: skipped (the result run timed out). ${BASELINE_HINTS['result-timed-out']}`;
   if (baseline.status === 'skipped' && baseline.reason === 'sandbox-unavailable')

@@ -353,7 +353,8 @@ const SOURCE_MAX_LITERAL_CHARS = 400;
 const SOURCE_MAX_LITERALS = 5000;
 
 // Each backtick string literal of a JS source with every `${...}` replaced by `1`;
-// literals that are long, contain a newline, or never close are skipped.
+// literals that are long, contain an interior newline, or never close are
+// skipped. A leading or trailing `\n` escape only adds a blank line, so it is cut.
 function templateLiteralsOf(source) {
   const out = [];
   const n = source.length;
@@ -377,7 +378,8 @@ function templateLiteralsOf(source) {
       while (i < n && source[i] !== '`') {
         if (source[i] === '\\') {
           const escaped = source[i + 1];
-          if (escaped === 'n' || escaped === 'r' || escaped === undefined) valid = false;
+          if (escaped === 'r' || escaped === undefined) valid = false;
+          else if (escaped === 'n') rendered += '\n';
           else rendered += escaped;
           i += 2;
         } else if (source[i] === '$' && source[i + 1] === '{') {
@@ -401,7 +403,9 @@ function templateLiteralsOf(source) {
           i = end < 0 ? n : end;
         }
       }
-      if (i < n && valid) out.push(rendered);
+      // Escaped newlines only: a raw one already cleared `valid`.
+      const line = rendered.replace(/^\n+|\n+$/g, '');
+      if (i < n && valid && !line.includes('\n')) out.push(line);
       i += 1;
     } else i += 1;
   }
