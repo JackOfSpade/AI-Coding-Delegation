@@ -1075,6 +1075,7 @@ const JOB_INPUT_KEYS = [
   'requireSandbox',
   'unsafePolicyOnlyVerifier',
   'acceptVerifierBlockers',
+  'acceptUnknownScopeBlockers',
   'profile',
   'effort',
   'maxRepairRounds',
@@ -1169,6 +1170,7 @@ export function validateJobRequest(input) {
     (Object.hasOwn(input, 'requireSandbox') ||
       Object.hasOwn(input, 'unsafePolicyOnlyVerifier') ||
       input.acceptVerifierBlockers !== undefined ||
+      input.acceptUnknownScopeBlockers !== undefined ||
       input.verifierMode !== undefined ||
       input.verifierTimeoutSec !== undefined ||
       input.verifierInterpreter !== undefined ||
@@ -1209,6 +1211,8 @@ export function validateJobRequest(input) {
     throw new Error('unsafePolicyOnlyVerifier must be boolean');
   if (input.acceptVerifierBlockers != null && typeof input.acceptVerifierBlockers !== 'boolean')
     throw new Error('acceptVerifierBlockers must be boolean');
+  if (input.acceptUnknownScopeBlockers != null && typeof input.acceptUnknownScopeBlockers !== 'boolean')
+    throw new Error('acceptUnknownScopeBlockers must be boolean');
   if (input.unsafePolicyOnlyVerifier === true && input.testCommandSource === 'repo')
     throw new Error('repository testCommand cannot use unsafe policy-only verification');
   if (input.verifierMode != null && !VERIFIER_MODES.has(input.verifierMode))
@@ -2088,17 +2092,30 @@ export class JobManager {
         // Only files this testCommand still runs are worth dropping; a narrowed
         // command that no longer reaches them gets a note instead.
         const resolved = new Set(verifierPreflight.resolvedFiles);
-        verifierPreflight.previousFailures = previousFailures.map((failure) =>
-          failure.files.length && resolved.size && !verifierPreflight.limited
+        // A stack trace names the runner too; excluding it would run no test.
+        const scripts = new Set(verifierPreflight.runnerScripts ?? []);
+        verifierPreflight.previousFailures = previousFailures.map((observed) => {
+          let failure = observed;
+          const suites = failure.files.filter((file) => !scripts.has(file));
+          if (suites.length < failure.files.length)
+            failure = suites.length
+              ? { ...failure, files: suites }
+              : {
+                  ...failure,
+                  files: [],
+                  runnerOnly: failure.files,
+                  advice: 'Only the script testCommand runs was named: keep it, find the failing suite and check it in the primary.',
+                };
+          return failure.files.length && resolved.size && !verifierPreflight.limited
             ? { ...failure, inCommand: failure.files.filter((file) => resolved.has(file)) }
-            : failure,
-        );
+            : failure;
+        });
         if (verifierPreflight.status !== 'blocking') verifierPreflight.status = 'warning';
       }
       // A blocker in a suite the job owns must keep running (dropping it drops
       // the job's own test); the preflight offers a per-test exclusion instead.
       const blockingFiles = (verifierPreflight?.blocking ?? []).flatMap((finding) =>
-        finding.path === 'testCommand' || finding.mustRun ? [] : [finding.path],
+        finding.path === 'testCommand' || finding.mustRun || finding.scopeUnknown ? [] : [finding.path],
       );
       const failureFiles = (verifierPreflight?.previousFailures ?? []).flatMap((failure) => failure.inCommand ?? failure.files);
       // With nothing blocking and no earlier failure, a warning on a file the
@@ -2116,13 +2133,16 @@ export class JobManager {
       // An export-only suite runs no tests, so narrowing its command is
       // meaningless: keep the preflight's own suggestedTestCommand.
       const exportOnly = (verifierPreflight?.blocking ?? []).some((finding) => finding.code === 'export-only-suite');
-      const drop = exportOnly ? [] : [...new Set([...blockingFiles, ...failureFiles, ...warningFiles])];
+      const isSuite = (file) => !(verifierPreflight?.runnerScripts ?? []).includes(file);
+      const drop = exportOnly ? [] : [...new Set([...blockingFiles, ...failureFiles, ...warningFiles])].filter(isSuite);
       const narrowed = drop.length
         ? narrowTestCommand({ repoPath, testCommand: input.testCommand, denyRead: input.denyRead, files: drop })
         : undefined;
       // A warning on a file the command does not reach narrows nothing.
-      if (narrowed && (blockingFiles.length || failureFiles.length || narrowed.drop.length)) {
-        verifierPreflight.drop = narrowed.drop.length ? narrowed.drop : drop.slice(0, 24);
+      const dropped = narrowed?.drop.filter(isSuite) ?? [];
+      // Narrowing that could only drop the runner suggests nothing.
+      if (narrowed && (narrowed.drop.length ? dropped.length : blockingFiles.length || failureFiles.length)) {
+        verifierPreflight.drop = dropped.length ? dropped : drop.slice(0, 24);
         if (narrowed.command) verifierPreflight.suggestedTestCommand = narrowed.command;
         else verifierPreflight.narrowing = narrowed.reason;
       }
@@ -2153,8 +2173,11 @@ export class JobManager {
       // exists. baseline-diff tolerates failures the start snapshot shares, and a
       // policy-only verifier has no sandbox to deny the write.
       if (verifierPreflight?.blocking?.length && input.requireSandbox === true && input.verifierMode !== 'baseline-diff') {
-        if (input.acceptVerifierBlockers !== true) throw new Error(verifierBlockingMessage(verifierPreflight));
+        const unknownOnly = verifierPreflight.blocking.every((finding) => finding.scopeUnknown === true);
+        if (input.acceptVerifierBlockers !== true && !(unknownOnly && input.acceptUnknownScopeBlockers === true))
+          throw new Error(verifierBlockingMessage(verifierPreflight));
         verifierPreflight.blockersAccepted = true;
+        if (unknownOnly && input.acceptVerifierBlockers !== true) verifierPreflight.acceptedScope = 'unknown';
       }
     }
     const cooldown = await this.#creditCooldownStart(input.executionProfile, creditCooldownMs, listStored);

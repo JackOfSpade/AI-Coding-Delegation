@@ -63,10 +63,15 @@ const startProps = {
     description:
       'High-friction consent for this caller-supplied testCommand to run policy-only when no macOS sandbox can be applied. A policy-only result can never trigger repair.',
   },
+  acceptUnknownScopeBlockers: {
+    type: 'boolean',
+    description:
+      'Start when every blocking preflight finding is of unknown scope: the custom runner was given suite files but its scope could not be determined, so blockers reachable only through suites it was not given may or may not run. Refused when any certain blocker exists (use acceptVerifierBlockers for that). Certain blockers are listed first and counted separately.',
+  },
   acceptVerifierBlockers: {
     type: 'boolean',
     description:
-      'Start even though the static verifier preflight found blocking findings: writes the verifier sandbox is certain to deny (a hard-coded system temp path, or a worktree path outside ownedPaths/extraWritable such as mkdtemp(join(process.cwd(), ".x-"))). Without it such a start is refused before any job exists, naming each file:line and target, the extraWritable glob that would cover a worktree target, and a narrowed testCommand when one can be derived. A write target with an unresolved leading segment is reported as uncertain and never refused, so it needs no acceptance. Pass it only after deciding the finding is a false positive or the failure is acceptable.',
+      'Accepts every blocking finding, certain and unknown-scope alike (acceptUnknownScopeBlockers accepts only the unknown-scope ones). Start even though the static verifier preflight found blocking findings: writes the verifier sandbox is certain to deny (a hard-coded system temp path, or a worktree path outside ownedPaths/extraWritable such as mkdtemp(join(process.cwd(), ".x-"))). Without it such a start is refused before any job exists, naming each file:line and target, the extraWritable glob that would cover a worktree target, and a narrowed testCommand when one can be derived. A write target with an unresolved leading segment is reported as uncertain and never refused, so it needs no acceptance. Pass it only after deciding the finding is a false positive or the failure is acceptable.',
   },
   verifierMode: {
     enum: ['standard', 'baseline-diff'],
@@ -776,6 +781,7 @@ export function createMcpServer(
             testCommand: args.testCommand,
             ...(args.unsafePolicyOnlyVerifier !== undefined ? { unsafePolicyOnlyVerifier: args.unsafePolicyOnlyVerifier } : {}),
             ...(args.acceptVerifierBlockers !== undefined ? { acceptVerifierBlockers: args.acceptVerifierBlockers } : {}),
+            ...(args.acceptUnknownScopeBlockers !== undefined ? { acceptUnknownScopeBlockers: args.acceptUnknownScopeBlockers } : {}),
             ...(args.verifierMode !== undefined ? { verifierMode: args.verifierMode } : {}),
             ...(args.verifierTimeoutSec !== undefined ? { verifierTimeoutSec: args.verifierTimeoutSec } : {}),
             ...(args.verifierInterpreter !== undefined ? { verifierInterpreter: args.verifierInterpreter } : {}),

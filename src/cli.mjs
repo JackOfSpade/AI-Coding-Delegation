@@ -41,7 +41,13 @@ const CLI_COMMANDS = Object.freeze({
       'extraWritable',
       'repoPath',
     ],
-    booleanFlags: ['allowNetwork', 'foreground', 'unsafe-policy-only-verifier', 'accept-verifier-blockers'],
+    booleanFlags: [
+      'allowNetwork',
+      'foreground',
+      'unsafe-policy-only-verifier',
+      'accept-verifier-blockers',
+      'accept-unknown-scope-blockers',
+    ],
     positionals: 'task',
   },
   wait: {
@@ -183,6 +189,9 @@ function startRequest(flags, positionals) {
     ...(flags.allowNetwork !== undefined ? { allowNetwork: bool(flags.allowNetwork) } : {}),
     ...(flags['unsafe-policy-only-verifier'] !== undefined ? { unsafePolicyOnlyVerifier: bool(flags['unsafe-policy-only-verifier']) } : {}),
     ...(flags['accept-verifier-blockers'] !== undefined ? { acceptVerifierBlockers: bool(flags['accept-verifier-blockers']) } : {}),
+    ...(flags['accept-unknown-scope-blockers'] !== undefined
+      ? { acceptUnknownScopeBlockers: bool(flags['accept-unknown-scope-blockers']) }
+      : {}),
     ...(flags.extraWritable !== undefined ? { extraWritable: decode(flags.extraWritable, []) } : {}),
     repoPath: flags.repoPath,
   };

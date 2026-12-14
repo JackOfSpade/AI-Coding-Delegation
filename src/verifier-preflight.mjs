@@ -97,10 +97,18 @@ const VALUE_FLAGS = new Set([
  * program; every later word is that program's argument), or -1 when the
  * segment runs no script file (`-e`, `-c`, `-m`, `node --test`, another tool).
  */
-const interpreter = (words) => /^(?:node(?:\d+)?|nodejs|bun|tsx|ts-node|python(?:\d+(?:\.\d+)?)?)$/.test(posix.basename(words[0] ?? ''));
+const interpreter = (words) =>
+  /^(?:node(?:\d+)?|nodejs|bun|tsx|ts-node|python(?:\d+(?:\.\d+)?)?)$/.test(posix.basename(words[programIndex(words)] ?? ''));
+const ASSIGNMENT = /^([A-Za-z_]\w*)=([\s\S]*)$/;
+/** Where a segment's program starts, past `NAME=value` words and an `env`/`cross-env` prefix. */
+function programIndex(words) {
+  let index = 0;
+  while (index < words.length && (ASSIGNMENT.test(words[index]) || /^(?:env|cross-env)$/.test(posix.basename(words[index])))) index++;
+  return index;
+}
 function interpreterScriptIndex(words) {
   if (!interpreter(words)) return -1;
-  for (let index = 1; index < words.length; index++) {
+  for (let index = programIndex(words) + 1; index < words.length; index++) {
     const word = words[index];
     if (word === '--') return index + 1 < words.length ? index + 1 : -1;
     if (['-e', '--eval', '-p', '--print', '-c', '-m', '--test'].includes(word)) return -1;
@@ -108,6 +116,17 @@ function interpreterScriptIndex(words) {
     if (VALUE_FLAGS.has(word)) index++;
   }
   return -1;
+}
+
+/** The script a segment runs, also behind a launcher (`npx tsx x.mjs`) or executed directly, or -1. */
+function launchedScriptIndex(words) {
+  const at = words.findIndex((word) => interpreter([word]));
+  if (at >= 0) {
+    const script = interpreterScriptIndex(words.slice(at));
+    return script < 0 ? -1 : script + at;
+  }
+  const program = programIndex(words);
+  return JS_FILE.test(words[program] ?? '') ? program : -1;
 }
 
 // A deliberately small string grammar covers literal test lists and argv-based
@@ -177,6 +196,36 @@ function localReferences(text, argv = []) {
     found.push(...resolved);
   }
   return { found, incomplete };
+}
+
+// Environment variables a runner may select its suites through, and values that
+// switch something on rather than name a suite.
+const SUITE_VARIABLE = /(?:^|_)(?:SUITES?|SPECS?|TESTS|TEST_FILES?)$/;
+const NOT_A_SUITE = /^(?:\d+|true|false|yes|no|on|off|all)$/i;
+const TEST_FOLDER = /(?:^|\/)(?:tests?|__tests__|specs?)\//;
+const readsVariable = (text, name) =>
+  new RegExp(
+    `(?:process\\.env(?:\\.|\\[\\s*['"])|os\\.environ(?:\\.get\\(|\\[)\\s*['"]|os\\.getenv\\(\\s*['"])${name}\\b|\\{[^{}]*\\b${name}\\b[^{}]*\\}\\s*=\\s*process\\.env\\b`,
+  ).test(text);
+/**
+ * The files a suite name stands for: a folder the runner names wins, else a
+ * test folder or test file name. Never an ordinary source file of that name.
+ */
+function suiteFiles(name, runner, runnerText, candidates) {
+  const stem = (value) => value.replace(/\.(?:[cm]?[jt]sx?|py)$/, '');
+  const wanted = stem(name.replace(/^\.\//, ''));
+  const matches = candidates.filter((file) => {
+    if (file === runner || !TEST_CODE.test(file)) return false;
+    const path = stem(file);
+    const base = posix.basename(path);
+    return path === wanted || path.endsWith(`/${wanted}`) || base.replace(/[.-](?:test|spec)$/, '') === wanted;
+  });
+  const home = posix.dirname(runner);
+  const named = matches.filter((file) => {
+    const folder = posix.relative(home, posix.dirname(file));
+    return folder && !folder.startsWith('..') && new RegExp(`['"\`/]${escapeRegExp(folder)}(?:/|['"\`])`).test(runnerText);
+  });
+  return named.length ? named : matches.filter((file) => TEST_FOLDER.test(file) || TEST_FILE_NAME.test(posix.basename(file)));
 }
 
 const MAX_FINDINGS = 24;
@@ -895,7 +944,39 @@ function scanVerifier({ repoPath, testCommand, denyRead = [], writeScope, ownedP
     }
     return exportOnlyCounts.get(path);
   };
-  const command = (text, depth = 0) => {
+  // Suites selected through an environment variable, and the names no file was found for.
+  const envSelections = [];
+  // Scripts the command runs that are not themselves suites: never worth dropping.
+  const runnerScripts = new Set();
+  const selectByEnv = (runner, env) => {
+    const operands = [];
+    let runnerText;
+    for (const [variable, value] of env) {
+      if (!SUITE_VARIABLE.test(variable)) continue;
+      const names = [...new Set(value.split(/[,\s]+/).filter((name) => name && !NOT_A_SUITE.test(name)))];
+      if (!names.length) continue;
+      runnerText ??= jsText(runner) ?? '';
+      // The runner itself, or a local module it imports, must read the variable.
+      const helpers = () =>
+        localReferences(runnerText)
+          .found.filter((specifier) => specifier.startsWith('.'))
+          .map((specifier) => posix.normalize(posix.join(posix.dirname(runner), specifier)))
+          .filter((file) => candidates.includes(file));
+      if (!readsVariable(runnerText, variable) && !helpers().some((file) => readsVariable(jsText(file) ?? '', variable))) continue;
+      const selection = { runner, variable, files: new Map(), missing: [] };
+      for (const name of names) {
+        const files = suiteFiles(name, runner, runnerText, candidates);
+        if (!files.length) selection.missing.push(name);
+        for (const file of files) {
+          selection.files.set(file, name);
+          operands.push(file);
+        }
+      }
+      envSelections.push(selection);
+    }
+    return operands;
+  };
+  const command = (text, depth = 0, inherited = new Map()) => {
     if (commands.has(text) || depth > 8) {
       limited = true;
       return;
@@ -905,12 +986,29 @@ function scanVerifier({ repoPath, testCommand, denyRead = [], writeScope, ownedP
     block(writeFindings(text, 'testCommand', { repoPath: policy.repoPath, writeScope }));
     const parsed = commandSegments(text);
     limited ||= parsed.incomplete;
+    const exported = new Map(inherited);
     for (const [segment, words] of parsed.segments.entries()) {
+      const env = new Map(exported);
+      for (const word of words.slice(0, programIndex(words))) {
+        const assignment = ASSIGNMENT.exec(word);
+        if (assignment) env.set(assignment[1], assignment[2]);
+      }
+      if (words[0] === 'export')
+        for (const word of words.slice(1)) {
+          const assignment = ASSIGNMENT.exec(word);
+          if (assignment) exported.set(assignment[1], assignment[2]);
+        }
       const script = /\b(?:npm|pnpm|yarn)\s+(?:run\s+)?([\w:-]+)/.exec(words.join(' '))?.[1];
       const matched = words.map(() => new Set());
       if (depth === 0) words0.push({ words, spans: parsed.spans[segment], matched, script });
       const scriptAt = interpreterScriptIndex(words);
       const runner = segmentRunner(words);
+      const launchedAt = launchedScriptIndex(words);
+      if (launchedAt >= 0) {
+        const path = posix.normalize(words[launchedAt]);
+        const suite = TEST_FILE_NAME.test(posix.basename(path)) || TEST_FOLDER.test(path);
+        if (available.has(path) && !suite) runnerScripts.add(path);
+      }
       // A JS test file run directly (`node a.js`, `node --test a.js`) that only exports its tests runs none.
       const direct = [];
       if (scriptAt >= 0) {
@@ -939,7 +1037,16 @@ function scanVerifier({ repoPath, testCommand, denyRead = [], writeScope, ownedP
           .filter((word) => !word.startsWith('-') && TEST_CODE.test(word))
           .map((word) => posix.normalize(word));
         // Recorded without operands too: a runner some segment runs unfiltered is never scoped.
-        runners.push({ path: posix.normalize(words[scriptAt]), operands });
+        const path = posix.normalize(words[scriptAt]);
+        const chosen = available.has(path) ? selectByEnv(path, env) : [];
+        runners.push({ path, operands: [...operands, ...chosen] });
+        if (available.has(path) && (operands.length || chosen.length)) runnerScripts.add(path);
+        // A runner that loads suites dynamically imports none of them statically.
+        for (const file of chosen) {
+          edge(path, file);
+          enqueue(file, [], path);
+          named.add(file);
+        }
       }
       for (let index = 0; index < words.length; index++) {
         const word = words[index].replace(/^--(?:import|require|loader)=/, '').replace(/^\.\//, '');
@@ -964,7 +1071,7 @@ function scanVerifier({ repoPath, testCommand, denyRead = [], writeScope, ownedP
       if (script) {
         try {
           const pkg = JSON.parse(read('package.json'));
-          if (typeof pkg.scripts?.[script] === 'string') command(pkg.scripts[script], depth + 1);
+          if (typeof pkg.scripts?.[script] === 'string') command(pkg.scripts[script], depth + 1, env);
           else limited = true;
         } catch {
           limited = true;
@@ -1001,7 +1108,7 @@ function scanVerifier({ repoPath, testCommand, denyRead = [], writeScope, ownedP
             return {
               runner: path,
               base: words
-                .slice(0, at + 1)
+                .slice(programIndex(words), at + 1)
                 .map(shellWord)
                 .join(' '),
             };
@@ -1094,6 +1201,7 @@ function scanVerifier({ repoPath, testCommand, denyRead = [], writeScope, ownedP
   // trusted only when every file its selected suites reach was read.
   const selectedSuites = new Set();
   const scopeUnavailable = [];
+  const unknownScopes = [];
   const missingArguments = [];
   // A runner argument the worker will create (inside ownedPaths) names a suite
   // that does not exist yet: pending, so the rest of its folder is unselected.
@@ -1142,6 +1250,9 @@ function scanVerifier({ repoPath, testCommand, denyRead = [], writeScope, ownedP
     const unread = [...closure].filter((file) => !resolvedFiles.has(file)).length;
     if (unread) {
       scopeUnavailable.push({ runner: path, unreadFiles: unread });
+      const unknownFolders = new Set([...selected, ...pending].map((file) => dirname(file)));
+      const unknownSuites = direct.filter((file) => !selected.includes(file) && TEST_CODE.test(file) && unknownFolders.has(dirname(file)));
+      if (unknownSuites.length) unknownScopes.push({ runner: path, selected, pending: [...pending], suites: unknownSuites });
       if (missing.length) missingArguments.push({ runner: path, files: missing.sort().slice(0, MAX_FINDINGS), scoped: false });
       return [];
     }
@@ -1374,18 +1485,27 @@ function scanVerifier({ repoPath, testCommand, denyRead = [], writeScope, ownedP
   let uncertain = uncertainFound;
   let advisory = [];
   let scopedWarnings = 0;
-  if (scopes.length) {
-    const runnerPaths = new Set(scopes.map((scope) => scope.runner));
-    const unselectedSuites = new Set(scopes.flatMap((scope) => scope.suites));
+  const unselectedFor = (scopeList) => {
+    const runnerPaths = new Set(scopeList.map((scope) => scope.runner));
+    const unselectedSuites = new Set(scopeList.flatMap((scope) => scope.suites));
     const kept = new Set();
-    for (const root of [...named, 'testCommand', ...scopes.flatMap((scope) => scope.selected)])
+    for (const root of [...named, 'testCommand', ...scopeList.flatMap((scope) => scope.selected)])
       if (!runnerPaths.has(root)) for (const file of reachable(root)) kept.add(file);
     for (const file of runnerPaths)
       if (!kept.has(file) && !unselectedSuites.has(file)) {
         kept.add(file);
         for (const next of edges.get(file) ?? []) if (!unselectedSuites.has(next)) runnerPaths.add(next);
       }
-    const unselected = (path) => !kept.has(path) && scopes.find((scope) => scope.suites.some((suite) => reachable(suite).has(path)));
+    return (path) => !kept.has(path) && scopeList.find((scope) => scope.suites.some((suite) => reachable(suite).has(path)));
+  };
+  if (!scopes.length && unknownScopes.length) {
+    const unknownUnselected = unselectedFor(unknownScopes);
+    for (const finding of blocking)
+      if (finding.path !== 'testCommand' && !finding.moduleScope && !isOwned(finding.path) && unknownUnselected(finding.path))
+        finding.scopeUnknown = true;
+  }
+  if (scopes.length) {
+    const unselected = unselectedFor(scopes);
     const demoted = blocking.filter((finding) => finding.path !== 'testCommand' && !finding.moduleScope && unselected(finding.path));
     advisory = demoted.map((finding) => ({ ...finding, runner: unselected(finding.path).runner }));
     blocking.splice(0, blocking.length, ...blocking.filter((finding) => !demoted.includes(finding)));
@@ -1399,6 +1519,8 @@ function scanVerifier({ repoPath, testCommand, denyRead = [], writeScope, ownedP
     const testFiles = warningTestFiles(warning.path);
     if (testFiles.length) warning.testFiles = testFiles;
   }
+  if (blocking.some((finding) => finding.scopeUnknown))
+    blocking.splice(0, blocking.length, ...blocking.filter((f) => !f.scopeUnknown), ...blocking.filter((f) => f.scopeUnknown));
   blocking.splice(MAX_FINDINGS);
   for (const finding of [...blocking, ...uncertain]) {
     // Naming the runner says nothing when it was given files: name those that reach the write.
@@ -1413,6 +1535,10 @@ function scanVerifier({ repoPath, testCommand, denyRead = [], writeScope, ownedP
   // test-name filter already in testCommand, or by a sandbox skip guard.
   const kept = [];
   for (const finding of blocking) {
+    if (finding.scopeUnknown) {
+      kept.push(finding);
+      continue;
+    }
     if (finding.path === 'testCommand') {
       kept.push(finding);
       continue;
@@ -1444,20 +1570,32 @@ function scanVerifier({ repoPath, testCommand, denyRead = [], writeScope, ownedP
   const suggestedExportOnly = blocking.find((finding) => finding.code === 'export-only-suite' && finding.command)?.command;
   const namedBlocker = blocking.find((finding) => finding.mustRun && typeof finding.testName === 'string');
   const testNameExclusion = namedBlocker ? testNameExclusionFor(testCommand, namedBlocker.testName) : undefined;
+  // A selected suite with no file, or one the scan limits left unread, is named.
+  const unscannedSuites = envSelections.flatMap(({ runner, variable, files, missing }) => {
+    const suites = [...new Set([...missing, ...[...files].filter(([file]) => !resolvedFiles.has(file)).map(([file]) => file)])];
+    return suites.length ? [{ runner, variable, suites: suites.slice(0, MAX_FINDINGS) }] : [];
+  });
   const result = {
-    status: blocking.length ? 'blocking' : warnings.length || advisory.length || uncertain.length ? 'warning' : 'unknown',
+    status: blocking.length
+      ? 'blocking'
+      : warnings.length || advisory.length || uncertain.length || unscannedSuites.length
+        ? 'warning'
+        : 'unknown',
     scannedFiles: resolvedFiles.size,
     resolvedFiles: [...resolvedFiles],
     commandBytes,
-    limited: limited || !resolvedFiles.size,
+    limited: limited || !resolvedFiles.size || unscannedSuites.length > 0,
     warnings,
+    ...(unscannedSuites.length ? { unscannedSuites: unscannedSuites.slice(0, MAX_FINDINGS) } : {}),
     ...(blocking.length ? { blocking } : {}),
+    ...(blocking.some((finding) => finding.scopeUnknown) ? { unknownScopeBlockers: blocking.filter((f) => f.scopeUnknown).length } : {}),
     ...(uncertain.length ? { uncertain: uncertain.slice(0, MAX_FINDINGS), uncertainCount: uncertain.length } : {}),
     ...(scopeUnavailable.length ? { scopeUnavailable: scopeUnavailable.slice(0, MAX_FINDINGS) } : {}),
     ...(missingArguments.length ? { missingArguments: missingArguments.slice(0, MAX_FINDINGS) } : {}),
     ...(mustRunBlockers ? { mustRunBlockers } : {}),
     ...(testNameExclusion ? { testNameExclusion } : {}),
     ...(customRunner ? { customRunner } : {}),
+    ...(runnerScripts.size ? { runnerScripts: [...runnerScripts].sort() } : {}),
     ...(suggestedExportOnly ? { suggestedTestCommand: suggestedExportOnly } : {}),
     ...(advisory.length ? { advisory: advisory.slice(0, MAX_FINDINGS), advisoryCount: advisory.length } : {}),
     ...(scopes.length
@@ -1484,7 +1622,7 @@ function scanVerifier({ repoPath, testCommand, denyRead = [], writeScope, ownedP
     );
   };
   const runnerPaths = new Set(runners.filter((entry) => entry.operands.length).map((entry) => entry.path));
-  return { result, words: words0, named, testFilesFor, read, runnerPaths, selectedSuitesFor, argumentSuites };
+  return { result, words: words0, named, testFilesFor, read, runnerPaths, selectedSuitesFor, argumentSuites, envSelections };
 }
 
 /** The public static preflight of a testCommand (undefined without one). Pass
@@ -1986,7 +2124,8 @@ function narrowCommandText(text, words0, drop, argumentSuites = () => []) {
   for (const { words, spans, matched, script } of words0) {
     if (script) continue;
     const runner = segmentRunner(words);
-    const scriptAt = interpreterScriptIndex(words);
+    const scriptAt = launchedScriptIndex(words);
+    const launcher = words.findIndex((word) => interpreter([word]));
     const exclusions = [];
     let named = 0,
       kept = 0,
@@ -2017,7 +2156,7 @@ function narrowCommandText(text, words0, drop, argumentSuites = () => []) {
         continue;
       } else if (tests.length === 1 && tests[0] === words[index].replace(/^\.\//, '')) {
         // A preload (`--import x.mjs`) would leave its option without a value.
-        if (interpreter(words) && (scriptAt < 0 || index < scriptAt) && VALUE_FLAGS.has(words[index - 1]))
+        if (launcher >= 0 && (scriptAt < 0 || index < scriptAt) && VALUE_FLAGS.has(words[index - 1]))
           return {
             reason: `${words[index]} is loaded by ${words[index - 1]} for the whole command, not run as a test file; remove that option by hand if it must go`,
           };
@@ -2029,7 +2168,7 @@ function narrowCommandText(text, words0, drop, argumentSuites = () => []) {
             reason:
               index + 1 < words.length
                 ? `${words[index]} is the script this command runs and it is given arguments (${words.slice(index + 1, index + 3).join(' ')}${words.length > index + 3 ? ' …' : ''}); dropping it would run an argument as the program, so exclude the suites inside the runner instead`
-                : `${words[index]} is the script this command runs; dropping it would leave ${posix.basename(words[0])} with no program to run`,
+                : `${words[index]} is the script this command runs; dropping it would leave ${posix.basename(words[Math.max(launcher, 0)])} with no program to run`,
           };
         if (scriptAt >= 0 && index > scriptAt) runnerDropped++;
         edits.push({ span: spans[index], text: '' });
@@ -2086,6 +2225,12 @@ export function narrowTestCommand({ repoPath, testCommand, denyRead = [], files 
       drop: [],
     };
   const dropList = [...drop].sort().slice(0, 24);
+  const chosen = scan.envSelections.find((selection) => dropList.some((file) => selection.files.has(file)));
+  if (chosen)
+    return {
+      reason: `${chosen.runner} selects these suites through ${chosen.variable}; remove their names from it`,
+      drop: dropList,
+    };
   const direct = narrowCommandText(testCommand, scan.words, drop, scan.argumentSuites);
   if (direct.reason) return { reason: direct.reason, drop: dropList };
   let command = direct.command;
@@ -2145,7 +2290,7 @@ function mustRunAdvice(value, finding) {
 function verifierBlockingLines(value, { limit = MAX_FINDINGS } = {}) {
   if (!Array.isArray(value?.blocking)) return [];
   const shown = value.blocking.filter((finding) => BLOCKING_ADVICE[finding?.code] && typeof finding.path === 'string');
-  const lines = shown.slice(0, limit).map((finding) => {
+  const describe = (finding) => {
     const place = `${finding.path}${Number.isInteger(finding.line) ? `:${finding.line}` : ''}`;
     const runBy = finding.testFiles?.length ? `; run by ${finding.testFiles.join(', ')}` : '';
     if (finding.code === 'export-only-suite')
@@ -2170,7 +2315,24 @@ function verifierBlockingLines(value, { limit = MAX_FINDINGS } = {}) {
     if (finding.code === 'loopback-listen')
       return `verifier blocker: ${place}: opens a TCP listener (createServer / server.listen)${runBy} — ${advice}`;
     return `verifier blocker: ${place}: ${finding.call || 'write'} ${finding.target} — ${advice}${finding.extraWritable ? ` (extraWritable: "${finding.extraWritable}")` : ''}${runBy}`;
-  });
+  };
+  const unknown = shown.filter((finding) => finding.scopeUnknown === true);
+  if (unknown.length) {
+    const certain = shown.filter((finding) => finding.scopeUnknown !== true);
+    const group = (list, header) => [
+      ...(list.length ? [header] : []),
+      ...list.slice(0, limit).map(describe),
+      ...(list.length > limit ? [`verifier blocker: ${list.length - limit} more (detail "full" lists them)`] : []),
+    ];
+    return [
+      ...group(certain, `verifier blockers: ${certain.length} certain, run by the suites it was given:`),
+      ...group(
+        unknown,
+        `verifier blockers: ${unknown.length} of unknown scope (the runner's scope could not be determined, so the selected suites may or may not reach them):`,
+      ),
+    ];
+  }
+  const lines = shown.slice(0, limit).map(describe);
   return shown.length > lines.length
     ? [...lines, `verifier blocker: ${shown.length - lines.length} more (detail "full" lists them)`]
     : lines;
@@ -2216,6 +2378,12 @@ function verifierUncertainLines(value, { limit = MAX_FINDINGS } = {}) {
 }
 /** Why a runner's file arguments could not limit the findings. */
 const verifierScopeLines = (value) => [
+  ...(Array.isArray(value?.unscannedSuites) ? value.unscannedSuites : [])
+    .filter((gap) => typeof gap?.runner === 'string' && Array.isArray(gap.suites) && gap.suites.length)
+    .map(
+      (gap) =>
+        `verifier scope: ${gap.runner} selects suites through ${gap.variable}; NOT scanned: ${gap.suites.join(', ')} (no suite file was found, or the scan limits left it unread), so check it for sandbox-denied writes before spending`,
+    ),
   ...(Array.isArray(value?.scopeUnavailable) ? value.scopeUnavailable : [])
     .filter((gap) => typeof gap?.runner === 'string' && Number.isInteger(gap.unreadFiles))
     .map(
@@ -2291,53 +2459,63 @@ export function verifierBlockingMessage(value) {
   const exportOnly = blocking.some((finding) => finding?.code === 'export-only-suite');
   const exportOnlyAlone = exportOnly && blocking.every((finding) => finding?.code === 'export-only-suite');
   const noTest = 'A testCommand that runs only export-only test files executes no test, so a pass would prove nothing.';
-  return (
-    [
-      exportOnlyAlone
-        ? `verifier preflight refused the start: ${noTest}`
+  const unknownCount = blocking.filter((finding) => finding?.scopeUnknown === true).length;
+  const unknownAdvice = unknownCount
+    ? unknownCount === blocking.length
+      ? 'All blockers are of unknown scope: pass acceptUnknownScopeBlockers: true to start anyway (acceptVerifierBlockers: true also accepts them).'
+      : 'Fix or narrow the certain blockers listed first; after that acceptUnknownScopeBlockers: true covers the unknown-scope ones (acceptVerifierBlockers: true accepts both, and is the only flag that accepts the certain ones).'
+    : undefined;
+  const body = [
+    exportOnlyAlone
+      ? `verifier preflight refused the start: ${noTest}`
+      : unknownCount && unknownCount === blocking.length
+        ? 'verifier preflight refused the start: the testCommand runner imports writes the verifier sandbox would deny, but it is unknown whether the suites it was given run them; if they do, the job ends VERIFY_ENV_FAILED after spending its budget.'
         : 'verifier preflight refused the start: the testCommand runs writes the verifier sandbox is certain to deny, so the job would end VERIFY_ENV_FAILED after spending its budget.',
-      exportOnly && !exportOnlyAlone ? noTest : undefined,
-      blocking.some((finding) => finding?.code === 'process-inspection-suite')
-        ? 'A suite that reaches a ps probe in every test cannot pass in the verifier.'
-        : undefined,
-      blocking.some((finding) => finding?.code === 'process-inspection-tests')
-        ? 'A suite whose tests reach a ps probe fails in the verifier whatever the change does.'
-        : undefined,
-      ...verifierBlockingLines(value, { limit: COMPACT_FINDINGS }),
-      ...verifierScopeLines(value),
-      ...(Number.isInteger(value?.mustRunBlockers) && value.mustRunBlockers && !psSuitesOnly(value)
-        ? [
-            `verifier preflight: ${value.mustRunBlockers} blocker(s) are in files the job owns (ownedPaths), so testCommand must keep running them${
-              value.testNameExclusion?.command
-                ? `; skip only the failing test: \`${value.testNameExclusion.command}\``
-                : value.testNameExclusion
-                  ? value.customRunner && !hasTemplates(value)
-                    ? '; no per-test filter for this runner: apply with applyThenVerifyTolerate / verifiedBy (baseline-diff cannot parse a custom runner without testOutput templates)'
-                    : '; no per-test filter for this runner: start with verifierMode "baseline-diff", or apply with applyThenVerifyTolerate / verifiedBy'
-                  : ''
-            }`,
-          ]
-        : []),
-      narrowingLine(value),
-      value?.customRunner
-        ? `verifier preflight: ${value.customRunner} is a custom runner; ${
-            hasTemplates(value)
-              ? `verifierMode "baseline-diff" can compare it using ${value.repoTestOutput ? 'the .offload.json testOutput' : 'templates inferred from the runner source'}; otherwise `
-              : 'baseline-diff can compare only node:test/TAP/jest/vitest/pytest/go/cargo output, so verifierMode "baseline-diff" is not an alternative here; '
-          }${customRunnerAlternative(value)}`
-        : undefined,
-      testOutputSuggestionLine(value),
-      value?.mustRunBlockers && psSuitesOnly(value)
-        ? 'The blocked suites are in ownedPaths and fail in every test: omit testCommand (or drop them from it) and verify them in the primary with offload_apply verifiedBy, since applyThenVerify runs under the same sandbox.'
-        : value?.mustRunBlockers
-          ? 'Fix the tests, or skip only the listed test name: the suites in ownedPaths must keep running, so dropping them from testCommand is not an option, and acceptVerifierBlockers alone only pays for a run that will end VERIFY_ENV_FAILED.'
+    exportOnly && !exportOnlyAlone ? noTest : undefined,
+    blocking.some((finding) => finding?.code === 'process-inspection-suite')
+      ? 'A suite that reaches a ps probe in every test cannot pass in the verifier.'
+      : undefined,
+    blocking.some((finding) => finding?.code === 'process-inspection-tests')
+      ? 'A suite whose tests reach a ps probe fails in the verifier whatever the change does.'
+      : undefined,
+    ...verifierBlockingLines(value, { limit: COMPACT_FINDINGS }),
+    ...verifierScopeLines(value),
+    ...(Number.isInteger(value?.mustRunBlockers) && value.mustRunBlockers && !psSuitesOnly(value)
+      ? [
+          `verifier preflight: ${value.mustRunBlockers} blocker(s) are in files the job owns (ownedPaths), so testCommand must keep running them${
+            value.testNameExclusion?.command
+              ? `; skip only the failing test: \`${value.testNameExclusion.command}\``
+              : value.testNameExclusion
+                ? value.customRunner && !hasTemplates(value)
+                  ? '; no per-test filter for this runner: apply with applyThenVerifyTolerate / verifiedBy (baseline-diff cannot parse a custom runner without testOutput templates)'
+                  : '; no per-test filter for this runner: start with verifierMode "baseline-diff", or apply with applyThenVerifyTolerate / verifiedBy'
+                : ''
+          }`,
+        ]
+      : []),
+    narrowingLine(value),
+    value?.customRunner
+      ? `verifier preflight: ${value.customRunner} is a custom runner; ${
+          hasTemplates(value)
+            ? `verifierMode "baseline-diff" can compare it using ${value.repoTestOutput ? 'the .offload.json testOutput' : 'templates inferred from the runner source'}; otherwise `
+            : 'baseline-diff can compare only node:test/TAP/jest/vitest/pytest/go/cargo output, so verifierMode "baseline-diff" is not an alternative here; '
+        }${customRunnerAlternative(value)}`
+      : undefined,
+    testOutputSuggestionLine(value),
+    value?.mustRunBlockers && psSuitesOnly(value)
+      ? 'The blocked suites are in ownedPaths and fail in every test: omit testCommand (or drop them from it) and verify them in the primary with offload_apply verifiedBy, since applyThenVerify runs under the same sandbox.'
+      : value?.mustRunBlockers
+        ? 'Fix the tests, or skip only the listed test name: the suites in ownedPaths must keep running, so dropping them from testCommand is not an option, and acceptVerifierBlockers alone only pays for a run that will end VERIFY_ENV_FAILED.'
+        : blocking.some((finding) => value.runnerScripts?.includes(finding?.path))
+          ? 'Fix the listed writes, declare the listed extraWritable glob, or pass acceptVerifierBlockers: true to start anyway; keep the runner script in testCommand, or no test runs.'
           : 'Fix the tests, declare the listed extraWritable glob, drop the files from testCommand (and check them in the primary), or pass acceptVerifierBlockers: true to start anyway.',
-    ]
-      .filter(Boolean)
-      // MCP error text drops control characters, so newlines would run lines together.
-      .join(' | ')
-      .slice(0, 3_000)
-  );
+  ].filter(Boolean);
+  // MCP error text drops control characters, so newlines would run lines together.
+  if (!unknownCount) return body.join(' | ').slice(0, 3_000);
+  // Certain blockers come first and the acceptance advice is kept whole under the cap.
+  const advised = body.slice(0, -1);
+  const tail = ` | ${unknownAdvice}`;
+  return `${advised.join(' | ').slice(0, 3_000 - tail.length)}${tail}`;
 }
 
 /** Report lines for a stored preflight; `lean` (the compact report) names at most three of each kind. */
@@ -2359,23 +2537,25 @@ export function verifierPreflightLines(value, { lean = false } = {}) {
       "vite build bundles the config into node_modules/.vite-temp by default, and the job's node_modules is linked read-only, so the verifier fails with EPERM (VERIFY_ENV_FAILED); add --configLoader runner (Vite 6.1+) to the vite build command or package script",
   };
   return [
-    `verifier preflight: ${value.scannedFiles ?? 0} file(s) scanned; static advisory${value.limited ? ' (incomplete)' : ''}, not a sandbox test${value.blockersAccepted ? '; blocking findings accepted by the caller' : ''}`,
+    `verifier preflight: ${value.scannedFiles ?? 0} file(s) scanned; static advisory${value.limited ? ' (incomplete)' : ''}, not a sandbox test${value.blockersAccepted ? (value.acceptedScope === 'unknown' ? '; unknown-scope blocking findings accepted by the caller' : '; blocking findings accepted by the caller') : ''}`,
     ...verifierBlockingLines(value, { limit }),
     ...verifierAdvisoryLines(value, { limit }),
     ...verifierUncertainLines(value, { limit }),
     ...verifierScopeLines(value),
     ...(value.previousFailures ?? []).map((failure) =>
-      failure.inCommand?.length === 0 && failure.files?.length
-        ? `verifier session note: ${failure.jobId} (${failure.kind}): ${failure.files.join(', ')} no longer run by this testCommand`
-        : failure.cause && !(failure.inCommand ?? failure.files ?? []).length
-          ? `verifier session warning: ${failure.jobId} (${failure.kind}): Python interpreter failed at startup (${
-              failure.cause === 'random-device-denied' ? 'random device denied' : 'interpreter not readable'
-            }), not a test file; ${
-              failure.cause === 'random-device-denied'
-                ? 'set PYTHONHASHSEED=0 in testCommand or declare verifierInterpreter'
-                : 'declare verifierInterpreter and call it by absolute path'
-            }`
-          : `verifier session warning: ${failure.jobId} (${failure.kind}): ${(failure.inCommand ?? failure.files).join(', ') || 'offending files unknown'}; exclude these files from testCommand and check them in the primary before spending again`,
+      failure.runnerOnly
+        ? `verifier session warning: ${failure.jobId} (${failure.kind}): the output named only ${failure.runnerOnly.join(', ')}, which testCommand runs, so keep it; find the failing suite and check it in the primary`
+        : failure.inCommand?.length === 0 && failure.files?.length
+          ? `verifier session note: ${failure.jobId} (${failure.kind}): ${failure.files.join(', ')} no longer run by this testCommand`
+          : failure.cause && !(failure.inCommand ?? failure.files ?? []).length
+            ? `verifier session warning: ${failure.jobId} (${failure.kind}): Python interpreter failed at startup (${
+                failure.cause === 'random-device-denied' ? 'random device denied' : 'interpreter not readable'
+              }), not a test file; ${
+                failure.cause === 'random-device-denied'
+                  ? 'set PYTHONHASHSEED=0 in testCommand or declare verifierInterpreter'
+                  : 'declare verifierInterpreter and call it by absolute path'
+              }`
+            : `verifier session warning: ${failure.jobId} (${failure.kind}): ${(failure.inCommand ?? failure.files).join(', ') || 'offending files unknown'}; exclude these files from testCommand and check them in the primary before spending again`,
     ),
     narrowingLine(value),
     testOutputSuggestionLine(value),
@@ -2427,9 +2607,11 @@ const findingView = ({
   of,
   suite,
   command,
+  scopeUnknown,
 }) => ({
   code,
   path,
+  ...(scopeUnknown === true ? { scopeUnknown: true } : {}),
   ...(typeof suite === 'string' ? { suite } : {}),
   ...(typeof probe === 'string' ? { probe } : {}),
   ...(Number.isInteger(probeLine) ? { probeLine } : {}),
@@ -2507,6 +2689,7 @@ export function compactVerifierPreflight(value) {
         }
       : {}),
     ...(list('scopeUnavailable').length ? { scopeUnavailable: list('scopeUnavailable').slice(0, COMPACT_FINDINGS) } : {}),
+    ...(list('unscannedSuites').length ? { unscannedSuites: list('unscannedSuites').slice(0, COMPACT_FINDINGS) } : {}),
     ...(list('missingArguments').length ? { missingArguments: list('missingArguments').slice(0, COMPACT_FINDINGS) } : {}),
     ...(Array.isArray(value.scoped)
       ? {
@@ -2523,6 +2706,10 @@ export function compactVerifierPreflight(value) {
       ? { drop: value.drop.slice(0, COMPACT_FINDINGS), dropCount: value.drop.length }
       : {}),
     ...(value.blockersAccepted ? { blockersAccepted: true } : {}),
+    ...(Number.isInteger(value.unknownScopeBlockers) && value.unknownScopeBlockers
+      ? { unknownScopeBlockers: value.unknownScopeBlockers }
+      : {}),
+    ...(value.acceptedScope === 'unknown' ? { acceptedScope: 'unknown' } : {}),
     ...(Number.isInteger(value.mustRunBlockers) && value.mustRunBlockers ? { mustRunBlockers: value.mustRunBlockers } : {}),
     ...(value.testNameExclusion && typeof value.testNameExclusion === 'object' ? { testNameExclusion: value.testNameExclusion } : {}),
     ...(findings.length > COMPACT_FINDINGS || list('resolvedFiles').length

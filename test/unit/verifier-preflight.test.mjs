@@ -1921,3 +1921,160 @@ test('a malformed testOutput suggestion renders nothing and long templates are c
     true,
   );
 });
+
+function unknownScopeFixture(t) {
+  const suites = ['a.js', ...Array.from({ length: 30 }, (_, index) => `u${index}.js`)];
+  const { root, write } = runnerFixture(t, { suites });
+  // A file over the 2 MB read limit stays unread, so the selected suite's closure cannot be read whole.
+  write('scripts/chain/big.js', `export default '${'x'.repeat(2_100_000)}';`);
+  write(
+    'scripts/tests/a.js',
+    "import '../chain/big.js';\nimport { mkdtempSync } from 'node:fs';\nimport { join } from 'node:path';\nexport default [() => mkdtempSync(join(process.cwd(), '.x-'))];",
+  );
+  for (let index = 0; index < 30; index++)
+    write(`scripts/tests/u${index}.js`, `import { mkdtempSync } from 'node:fs';\nexport default [() => mkdtempSync('/tmp/u${index}-')];`);
+  return root;
+}
+
+test('without runner scoping, blockers only reachable through unselected suites are unknown and certain ones come first', (t) => {
+  const root = unknownScopeFixture(t);
+  const result = preflightVerifier({ repoPath: root, testCommand: `${RUNNER} a.js`, writeScope: ['src/**'] });
+  assert.ok(result.scopeUnavailable.length > 0);
+  assert.ok(result.blocking.length <= 24);
+  const certain = result.blocking.filter((finding) => !finding.scopeUnknown);
+  const unknown = result.blocking.filter((finding) => finding.scopeUnknown);
+  assert.deepEqual(
+    certain.map((finding) => finding.path),
+    ['scripts/tests/a.js'],
+  );
+  assert.equal(result.blocking[0].path, 'scripts/tests/a.js');
+  assert.ok(unknown.length > 0);
+  assert.ok(unknown.every((finding) => /^scripts\/tests\/u\d+\.js$/.test(finding.path) && finding.mustRun === undefined));
+  assert.equal(result.unknownScopeBlockers, unknown.length);
+  const message = verifierBlockingMessage(result);
+  assert.ok(message.length <= 3000);
+  assert.ok(message.indexOf('scripts/tests/a.js') < message.indexOf('of unknown scope'));
+  assert.match(message, /1 certain/);
+  assert.match(message, /acceptUnknownScopeBlockers: true/);
+  const lines = verifierPreflightLines(result);
+  assert.ok(lines.findIndex((line) => line.includes('scripts/tests/a.js')) < lines.findIndex((line) => line.includes('of unknown scope')));
+  const compact = compactVerifierPreflight(result);
+  assert.equal(compact.counts.blocking, result.blocking.length);
+  assert.equal(compact.unknownScopeBlockers, unknown.length);
+  assert.equal(compact.findings[0].scopeUnknown, undefined);
+});
+
+test('with only unknown blockers the message advises acceptUnknownScopeBlockers alone', (t) => {
+  const root = unknownScopeFixture(t);
+  const result = preflightVerifier({ repoPath: root, testCommand: `${RUNNER} a.js`, writeScope: ['src/**', 'scripts/tests/a.js'] });
+  const onlyUnknown = { ...result, blocking: result.blocking.filter((finding) => finding.scopeUnknown) };
+  assert.ok(onlyUnknown.blocking.length > 0);
+  assert.match(verifierBlockingMessage(onlyUnknown), /All blockers are of unknown scope: pass acceptUnknownScopeBlockers: true/);
+  assert.match(verifierBlockingMessage(onlyUnknown), /unknown whether the suites it was given run them/);
+  assert.doesNotMatch(verifierBlockingMessage(onlyUnknown), /certain to deny/);
+});
+
+test('when runner scoping is available no finding is marked unknown', (t) => {
+  const { root } = runnerFixture(t);
+  const result = preflightVerifier({ repoPath: root, testCommand: `${RUNNER} diag.js a.js`, writeScope: [] });
+  assert.equal(result.unknownScopeBlockers, undefined);
+  assert.ok(result.blocking.every((finding) => finding.scopeUnknown === undefined));
+  assert.equal(verifierBlockingMessage(result).includes('unknown scope'), false);
+});
+
+// A runner that reads its suites from the folder at run time: no static import leads to them.
+function envRunnerFixture(t, read = 'process.env.TEST_SUITES') {
+  const { root, write } = fixture(t);
+  write(
+    'scripts/run-tests.mjs',
+    `const only = ${read};\nconst dir = new URL('./tests/', import.meta.url);\nfor (const file of await readdir(dir)) await import(new URL(file, dir));\n`,
+  );
+  write('scripts/tests/app.js', "import { mkdtempSync } from 'node:fs';\nexport default [() => mkdtempSync('/tmp/app-')];");
+  write('scripts/tests/other.js', "import { mkdtempSync } from 'node:fs';\nexport default [() => mkdtempSync('/tmp/other-')];");
+  write('src/app.js', 'export default 1;');
+  return { root, write };
+}
+const ENV_RUNNER = 'node scripts/run-tests.mjs';
+const scanEnv = (root, testCommand) => preflightVerifier({ repoPath: root, testCommand, writeScope: ['src/**'] });
+const blockedPaths = (result) => (result.blocking ?? []).map((finding) => finding.path);
+
+test('suites a runner selects through an environment variable are scanned', (t) => {
+  const { root, write } = envRunnerFixture(t);
+  write('package.json', JSON.stringify({ scripts: { one: `TEST_SUITES=app ${ENV_RUNNER}`, all: ENV_RUNNER } }));
+  for (const command of [
+    `TEST_SUITES=app ${ENV_RUNNER}`,
+    `env TEST_SUITES=app.js ${ENV_RUNNER}`,
+    `export TEST_SUITES=app && ${ENV_RUNNER}`,
+    'npm run one',
+    'TEST_SUITES=app npm run all',
+  ]) {
+    const result = scanEnv(root, command);
+    assert.deepEqual(blockedPaths(result), ['scripts/tests/app.js'], command);
+    assert.equal(result.unscannedSuites, undefined, command);
+  }
+  assert.deepEqual(blockedPaths(scanEnv(root, `TEST_SUITES=app,other ${ENV_RUNNER}`)).sort(), [
+    'scripts/tests/app.js',
+    'scripts/tests/other.js',
+  ]);
+});
+
+test('a selected suite with no file is named, and never matched to a source file', (t) => {
+  const { root } = envRunnerFixture(t);
+  const result = scanEnv(root, `TEST_SUITES=nope ${ENV_RUNNER}`);
+  assert.equal(result.status, 'warning');
+  assert.equal(result.limited, true);
+  assert.deepEqual(result.unscannedSuites, [{ runner: 'scripts/run-tests.mjs', variable: 'TEST_SUITES', suites: ['nope'] }]);
+  const line = /selects suites through TEST_SUITES; NOT scanned: nope/;
+  assert.ok(verifierPreflightLines(result).some((entry) => line.test(entry)));
+  assert.equal(compactVerifierPreflight(result).unscannedSuites[0].suites[0], 'nope');
+  const mixed = scanEnv(root, `TEST_SUITES=app,nope ${ENV_RUNNER}`);
+  assert.deepEqual(mixed.unscannedSuites[0].suites, ['nope']);
+  assert.match(verifierBlockingMessage(mixed), line);
+});
+
+test('only a suite variable the runner reads selects files', (t) => {
+  const { root } = envRunnerFixture(t, 'process.argv[2]');
+  for (const command of [`TEST_SUITES=app ${ENV_RUNNER}`, `TEST_TIMEOUT_MS=5 RUN_TESTS=1 ${ENV_RUNNER}`]) {
+    const result = scanEnv(root, command);
+    assert.equal(result.blocking, undefined, command);
+    assert.equal(result.unscannedSuites, undefined, command);
+  }
+});
+
+test('a variable read through destructuring or a helper module still selects, and narrowing names the variable', (t) => {
+  const { root, write } = envRunnerFixture(t, 'null');
+  write('scripts/select.mjs', 'export const { TEST_SUITES } = process.env;');
+  write('scripts/run-tests.mjs', "import './select.mjs';\nconst dir = new URL('./tests/', import.meta.url);\n");
+  const command = `TEST_SUITES=app,other ${ENV_RUNNER}`;
+  assert.equal(scanEnv(root, command).blocking.length, 2);
+  const narrowed = narrowTestCommand({ repoPath: root, testCommand: command, files: ['scripts/tests/app.js'] });
+  assert.equal(narrowed.command, undefined);
+  assert.match(narrowed.reason, /selects these suites through TEST_SUITES/);
+});
+
+test('a script behind a launcher or prefix is never narrowed away, and is reported as a runner script', (t) => {
+  const { root, write } = fixture(t);
+  write('scripts/run-tests.mjs', "import './tests/a.js';\n");
+  write('scripts/tests/a.js', 'export default [];');
+  for (const command of [
+    'npx tsx scripts/run-tests.mjs',
+    'timeout 60 node scripts/run-tests.mjs',
+    'NODE_ENV=test node scripts/run-tests.mjs',
+    './scripts/run-tests.mjs',
+  ]) {
+    const narrowed = narrowTestCommand({ repoPath: root, testCommand: command, files: ['scripts/run-tests.mjs'] });
+    assert.equal(narrowed.command, undefined, command);
+    assert.deepEqual(preflightVerifier({ repoPath: root, testCommand: command }).runnerScripts, ['scripts/run-tests.mjs'], command);
+  }
+  // A suite run directly is not a runner script.
+  assert.equal(preflightVerifier({ repoPath: root, testCommand: 'node scripts/tests/a.js' }).runnerScripts, undefined);
+});
+
+test('a blocker in the runner script never advises dropping it from testCommand', (t) => {
+  const { root, write } = fixture(t);
+  write('scripts/run-tests.mjs', "import { mkdtempSync } from 'node:fs';\nimport './tests/a.js';\nmkdtempSync('/tmp/runner-');\n");
+  write('scripts/tests/a.js', 'export default [];');
+  const message = verifierBlockingMessage(preflightVerifier({ repoPath: root, testCommand: 'node scripts/run-tests.mjs', writeScope: [] }));
+  assert.match(message, /keep the runner script in testCommand, or no test runs/);
+  assert.doesNotMatch(message, /drop the files from testCommand/);
+});
