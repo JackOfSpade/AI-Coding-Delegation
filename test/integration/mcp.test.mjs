@@ -15,6 +15,26 @@ const currentMeta = {
   _meta: { 'io.modelcontextprotocol/protocolVersion': '2026-07-28', 'io.modelcontextprotocol/clientCapabilities': {} },
 };
 const responseValues = (wire) => wire.trim().split('\n').filter(Boolean).map(JSON.parse);
+const range = (from, to) => Array.from({ length: to - from + 1 }, (_, index) => from + index);
+// The responses received so far. A partly written last frame is left for later.
+const arrived = (wire) => responseValues(wire.slice(0, wire.lastIndexOf('\n') + 1));
+// Polls instead of sleeping for a fixed time, so a loaded machine makes a test slower rather than failing it.
+async function waitUntil(condition, label) {
+  const deadline = Date.now() + 10_000;
+  do {
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    if (condition()) return;
+  } while (Date.now() < deadline);
+  assert.fail(`timed out waiting for ${label}`);
+}
+const waitForResponses = (wire, ids) =>
+  waitUntil(
+    () => {
+      const seen = new Set(arrived(wire()).map((value) => value.id));
+      return ids.every((id) => seen.has(id));
+    },
+    `responses to ${JSON.stringify(ids)}`,
+  );
 function jsonFrontmatter(text) {
   const match = text.match(/^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/);
   assert.ok(match, 'template has YAML frontmatter');
@@ -41,7 +61,12 @@ test('MCP lists exact tools, initializes, pings and dispatches', async () => {
   input.write('{"jsonrpc":"2.0","id":3,"method":"ping"}\n');
   input.write('{"jsonrpc":"2.0","id":null,"method":"tools/list"}\n');
   input.write('{"jsonrpc":"1.0","method":"ping"}\n');
-  await new Promise((r) => setTimeout(r, 10));
+  await waitUntil(
+    () =>
+      arrived(wire).some((value) => value.id === null && value.result?.tools) &&
+      [1, 2, 3].every((id) => arrived(wire).some((value) => value.id === id)),
+    'the initialize, tools/list and ping responses',
+  );
   const values = responseValues(wire);
   assert.match(wire, /offload_start/);
   assert.match(wire, /"id":1/);
@@ -265,7 +290,7 @@ test('MCP enforces advertised input schemas and maps only public operation optio
     applyThenVerify: 'node --test test/unit/a.test.mjs',
     applyThenVerifyTolerate: ['hard-coded /tmp one'],
   });
-  await new Promise((resolve) => setTimeout(resolve, 20));
+  await waitForResponses(() => wire, range(0, 44));
   const responses = wire.trim().split('\n').map(JSON.parse);
   for (const id of [1, 2, 3, 4, 5, 12, 13, 14, 16, 17, 18, 19, 20, 21, 22, 23, 25, 27, 28, 31, 32, 33, 34, 37, 38, 41, 42, 43])
     assert.equal(responses.find((value) => value.id === id).result.isError, true);
@@ -346,7 +371,7 @@ test('MCP exposes the baseline-diff verifier options, forwards only supplied val
   call(8, { mode: 'report', task: 'analyze', verifierMode: 'baseline-diff' });
   call(9, { mode: 'report', task: 'analyze', verifierTimeoutSec: 60 });
   call(10, { ...write, verifierMode: 'baseline-diff', unsafePolicyOnlyVerifier: true });
-  await new Promise((resolve) => setTimeout(resolve, 30));
+  await waitForResponses(() => wire, range(0, 10));
   const values = responseValues(wire);
   const properties = values.find((value) => value.id === 1).result.tools.find((tool) => tool.name === 'offload_start')
     .inputSchema.properties;
@@ -392,7 +417,7 @@ test('MCP exposes the turn policy and line-range hint, keeps the 1000-turn schem
   call(3, { ...write, budget: { turnPolicy: 'x' } });
   call(4, { ...write, budget: { maxTurns: 1001 } });
   call(5, { ...write, relevantPaths: ['src/a.mjs:20-10'] });
-  await new Promise((resolve) => setTimeout(resolve, 30));
+  await waitForResponses(() => wire, range(0, 5));
   const values = responseValues(wire);
   const tool = values.find((value) => value.id === 1).result.tools.find((candidate) => candidate.name === 'offload_start');
   const { budget, relevantPaths } = tool.inputSchema.properties;
@@ -475,7 +500,7 @@ test('MCP exposes applyThenVerify, forwards it with the request signal only when
     applyThenVerify: 'npx prettier --check src/a.js',
     applyThenVerifyFormat: 'npx prettier --write src/a.js',
   });
-  await new Promise((resolve) => setTimeout(resolve, 30));
+  await waitForResponses(() => wire, range(0, 26));
   const values = responseValues(wire);
   const tool = values.find((value) => value.id === 1).result.tools.find((candidate) => candidate.name === 'offload_apply');
   const { properties } = tool.inputSchema;
@@ -576,7 +601,7 @@ test('MCP exposes the bounded log window on offload_job, forwards it only when s
     [12, { lines: 5 }],
   ])
     call(id, { jobId: 'j', include: 'log', ...extra });
-  await new Promise((resolve) => setTimeout(resolve, 30));
+  await waitForResponses(() => wire, range(0, 12));
   const values = responseValues(wire);
   const tools = values.find((value) => value.id === 1).result.tools;
   const { properties, additionalProperties } = tools.find((candidate) => candidate.name === 'offload_job').inputSchema;
@@ -632,7 +657,7 @@ test('MCP revert defaults an omitted apply flag to a dry run in legacy and curre
   legacyCall(3, { jobId: 'legacy-apply', apply: true });
   currentCall(4, { jobId: 'current-dry-run' });
   currentCall(5, { jobId: 'current-apply', apply: true });
-  await new Promise((resolve) => setTimeout(resolve, 20));
+  await waitForResponses(() => wire, range(1, 5));
   assert.deepEqual(calls, [
     { jobId: 'legacy-dry-run', apply: false },
     { jobId: 'legacy-apply', apply: true },
@@ -662,7 +687,7 @@ test('MCP handles split current discovery and ignores initialized notification',
   const server = createMcpServer({}, { input, output });
   input.write('{"jsonrpc":"2.0","method":"notifications/initialized"}\n{"jsonrpc":"2.0","id":7,"method":"server/');
   input.write(`discover","params":${JSON.stringify(currentMeta)}}\n`);
-  await new Promise((r) => setTimeout(r, 10));
+  await waitForResponses(() => wire, [7]);
   assert.match(wire, /"id":7/);
   assert.match(wire, /2026-07-28/);
   server.close();
@@ -679,7 +704,7 @@ test('MCP keeps current requests stateless and legacy initialize envelopes separ
   input.write(`${JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'server/discover', params: currentMeta })}\n`);
   input.write('{"jsonrpc":"2.0","id":3,"method":"tools/list","params":{}}\n');
   input.write(`${JSON.stringify({ jsonrpc: '2.0', id: 4, method: 'tools/list', params: currentMeta })}\n`);
-  await new Promise((resolve) => setTimeout(resolve, 10));
+  await waitForResponses(() => wire, range(1, 4));
   const values = responseValues(wire);
   const legacy = values.find((value) => value.id === 1).result,
     modern = values.find((value) => value.id === 2).result,
@@ -794,7 +819,7 @@ test('MCP applies current envelopes per request, rejects malformed current metad
     `${JSON.stringify({ jsonrpc: '2.0', id: 10, method: 'initialize', params: { protocolVersion: '2026-07-28', ...currentMeta } })}\n`,
   );
   modernInput.write(`${JSON.stringify({ jsonrpc: '2.0', id: 11, method: 'tools/list', params: { extra: true, ...currentMeta } })}\n`);
-  await new Promise((resolve) => setTimeout(resolve, 30));
+  await waitForResponses(() => modernWire, range(1, 11));
   const modernValues = responseValues(modernWire);
   assert.equal(modernValues.find((value) => value.id === 1).result.resultType, 'complete');
   for (const id of [2, 3, 4, 5, 6])
@@ -833,7 +858,7 @@ test('MCP applies current envelopes per request, rejects malformed current metad
   discoverInput.write(
     `${JSON.stringify({ jsonrpc: '2.0', id: 5, method: 'resources/read', params: { uri: skillUri, ...currentMeta } })}\n`,
   );
-  await new Promise((resolve) => setTimeout(resolve, 30));
+  await waitForResponses(() => discoverWire, range(1, 5));
   const discoveredValues = responseValues(discoverWire);
   for (const id of [2, 3, 4, 5])
     assert.deepEqual(
@@ -859,7 +884,7 @@ test('MCP applies current envelopes per request, rejects malformed current metad
   legacyInput.write(JSON.stringify({ jsonrpc: '2.0', id: 3, method: 'skills/list', params: modernHint }) + '\n');
   legacyInput.write(JSON.stringify({ jsonrpc: '2.0', id: 4, method: 'skills/get', params: { uri: skillUri, ...modernHint } }) + '\n');
   legacyInput.write(JSON.stringify({ jsonrpc: '2.0', id: 5, method: 'resources/read', params: { uri: skillUri, ...modernHint } }) + '\n');
-  await new Promise((resolve) => setTimeout(resolve, 30));
+  await waitForResponses(() => legacyWire, range(1, 5));
   const legacyValues = responseValues(legacyWire);
   assert.equal(legacyValues.find((value) => value.id === 1).result.protocolVersion, '2025-06-18');
   for (const id of [2, 3, 4, 5]) {
@@ -927,7 +952,7 @@ test('MCP exposes the canonical static skill with exact resources and safe reque
   request(9, 'skills/list');
   request(10, 'skills/get', { uri: 'skill://offload/offload_sonnet/SKILL.md' });
   request(11, 'resources/read', { uri: 'skill://offload/offload_opus/SKILL.md' });
-  await new Promise((resolve) => setTimeout(resolve, 30));
+  await waitForResponses(() => wire, range(0, 11));
   const values = responseValues(wire);
   const listed = values.find((value) => value.id === 1).result,
     gotten = values.find((value) => value.id === 2).result,
@@ -1005,7 +1030,7 @@ test('MCP EOF requests bounded shutdown only from its local core', async () => {
     { input, output },
   );
   input.end();
-  await new Promise((resolve) => setTimeout(resolve, 10));
+  await waitUntil(() => calls > 0, 'the shutdown call');
   assert.equal(calls, 1);
   server.close();
 });
@@ -1023,7 +1048,7 @@ test('MCP rejects duplicate ids and non-plain tool arguments without replying to
   input.write('{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"offload_wait","arguments":{"jobId":"x"}}}\n');
   input.write('{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"offload_wait","arguments":{"jobId":"x"}}}\n');
   input.write('{"jsonrpc":"2.0","method":"tools/call","params":{"name":"offload_wait","arguments":[]}}\n');
-  await new Promise((resolve) => setTimeout(resolve, 10));
+  await waitUntil(() => /duplicate request id/.test(wire), 'the duplicate id error');
   assert.match(wire, /duplicate request id/);
   assert.doesNotMatch(wire, /invalid params/);
   release({});
@@ -1051,10 +1076,10 @@ test('MCP bounds concurrent stateful calls before dispatching more work', async 
     { input, output, maxPendingRequests: 1 },
   );
   input.write('{"jsonrpc":"2.0","id":0,"method":"initialize","params":{}}\n');
-  await new Promise((resolve) => setTimeout(resolve, 5));
+  await waitForResponses(() => wire, [0]);
   input.write('{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"offload_wait","arguments":{"jobId":"first"}}}\n');
   input.write('{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"offload_wait","arguments":{"jobId":"second"}}}\n');
-  await new Promise((resolve) => setTimeout(resolve, 10));
+  await waitForResponses(() => wire, [2]);
   assert.equal(calls, 1);
   assert.match(wire, /too many concurrent requests/);
   release({ ok: true });
@@ -1083,7 +1108,12 @@ test('MCP safely handles partial, oversized, malformed, and tools/call notificat
   input.write('{"jsonrpc":"2.0","method":"tools/call","params":{"name":"offload_job","arguments":{}}}\n');
   input.write('{bad}\n');
   input.write(`${'x'.repeat(1025)}\n`);
-  await new Promise((resolve) => setTimeout(resolve, 15));
+  await waitUntil(
+    () =>
+      arrived(wire).some((value) => value.id === 0 && value.result?.tools) &&
+      arrived(wire).filter((value) => value.error?.code === -32700).length >= 2,
+    'the list result and both parse errors',
+  );
   const values = wire.trim().split('\n').map(JSON.parse);
   assert.ok(values.some((value) => value.id === 0 && value.result?.tools));
   assert.equal(calls, 0);
@@ -1110,10 +1140,10 @@ test('MCP incrementally decodes split UTF-8 and closes on malformed bytes', asyn
   const split = request.indexOf(Buffer.from([0xc3]));
   input.write(request.subarray(0, split + 1));
   input.write(request.subarray(split + 1));
-  await new Promise((resolve) => setTimeout(resolve, 10));
+  await waitForResponses(() => wire, [1]);
   assert.ok(responseValues(wire).some((value) => value.id === 1 && value.result));
   input.write(Buffer.from([0x7b, 0xff, 0x7d, 0x0a]));
-  await new Promise((resolve) => setTimeout(resolve, 10));
+  await waitUntil(() => arrived(wire).some((value) => value.error?.code === -32700) && shutdowns > 0, 'the parse error and shutdown');
   assert.equal(responseValues(wire).filter((value) => value.error?.code === -32700).length, 1);
   assert.equal(shutdowns, 1);
   await server.close();
@@ -1131,12 +1161,12 @@ test('MCP pauses input and queues a bounded response sequence until stdout drain
   });
   const server = createMcpServer({}, { input, output });
   input.write('{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}\n');
-  await new Promise((resolve) => setTimeout(resolve, 5));
+  await waitUntil(() => writes.length >= 1, 'the first write');
   assert.equal(input.isPaused(), true, 'stdout backpressure pauses additional request intake');
   server.notifyProgress({ progress: 1 });
   assert.equal(writes.length, 1, 'the notification waits behind the blocked response');
   callbacks.shift()();
-  await new Promise((resolve) => setTimeout(resolve, 5));
+  await waitUntil(() => writes.length >= 2, 'the queued notification');
   assert.equal(writes.length, 2);
   assert.match(writes[1], /notifications\/progress/);
   callbacks.shift()();
@@ -1161,12 +1191,12 @@ test('MCP output-queue overflow detaches a blocked custom transport and shuts do
     { input, output, maxFrameBytes: 1024 },
   );
   input.write('{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}\n');
-  await new Promise((resolve) => setTimeout(resolve, 5));
+  await waitUntil(() => callbacks.length >= 1, 'the blocked first write');
   // The first response intentionally remains blocked. Large notifications
   // then exceed the 1 MiB minimum queue cap without requiring an unbounded
   // test allocation.
   for (let index = 0; index < 20; index++) server.notifyProgress({ index, text: 'x'.repeat(64 * 1024) });
-  await new Promise((resolve) => setTimeout(resolve, 10));
+  await waitUntil(() => shutdowns > 0, 'the shutdown call');
   assert.equal(shutdowns, 1);
   assert.equal(input.listenerCount('data'), 0, 'failed output must stop request intake');
   assert.equal(output.listenerCount('drain'), 0, 'failed output must not retain a drain listener');
@@ -1200,7 +1230,7 @@ test('MCP rejects an oversized first output frame before a custom stream can buf
   // The maximum-frame configuration has an 8 MiB output cap. The first
   // response must fail closed before output.write receives its oversized data.
   server.notifyProgress({ text: 'x'.repeat(8 * 1024 * 1024) });
-  await new Promise((resolve) => setTimeout(resolve, 10));
+  await waitUntil(() => shutdowns > 0, 'the shutdown call');
   assert.equal(writes, 0);
   assert.equal(shutdowns, 1);
   assert.equal(input.listenerCount('data'), 0);
@@ -1216,14 +1246,17 @@ test('MCP uniformly bounds deferred catalog requests and rejects duplicate non-t
   });
   const server = createMcpServer({}, { input, output, maxPendingRequests: 2 });
   input.write('{"jsonrpc":"2.0","id":0,"method":"initialize","params":{}}\n');
-  await new Promise((resolve) => setTimeout(resolve, 5));
+  await waitForResponses(() => wire, [0]);
   // The first catalog read is asynchronous. All frames are dispatched in the
   // same input turn, so only two can enter the pending map before it settles.
   for (let id = 1; id <= 5; id++) input.write(`${JSON.stringify({ jsonrpc: '2.0', id, method: 'skills/list' })}\n`);
-  await new Promise((resolve) => setTimeout(resolve, 40));
+  await waitForResponses(() => wire, range(1, 5));
   input.write('{"jsonrpc":"2.0","id":9,"method":"tools/list"}\n');
   input.write('{"jsonrpc":"2.0","id":9,"method":"tools/list"}\n');
-  await new Promise((resolve) => setTimeout(resolve, 10));
+  await waitUntil(
+    () => ['error', 'result'].every((key) => arrived(wire).some((value) => value.id === 9 && value[key])),
+    'both responses to id 9',
+  );
   const values = responseValues(wire);
   assert.equal(values.filter((value) => value.error?.message === 'too many concurrent requests').length, 3);
   assert.ok(values.some((value) => value.id === 9 && value.error?.message === 'duplicate request id'));
@@ -1241,7 +1274,10 @@ test('MCP discards an oversized unterminated frame before accepting the next fra
   input.write('{"jsonrpc":"2.0","id":99,"method":"initialize","params":{}}\n');
   input.write('x'.repeat(1025));
   input.write('\n{"jsonrpc":"2.0","id":4,"method":"ping"}\n');
-  await new Promise((resolve) => setTimeout(resolve, 15));
+  await waitUntil(
+    () => arrived(wire).some((value) => value.error?.message === 'frame too large') && arrived(wire).some((value) => value.id === 4),
+    'the frame error and ping',
+  );
   const values = wire.trim().split('\n').map(JSON.parse);
   assert.ok(values.some((value) => value.error?.message === 'frame too large'));
   assert.ok(values.some((value) => value.id === 4 && value.result));
@@ -1251,11 +1287,13 @@ test('MCP close aborts an active wait and shares one shutdown promise', async ()
   const input = new PassThrough(),
     output = new PassThrough();
   let shutdowns = 0,
+    entered = false,
     aborted = false;
   const server = createMcpServer(
     {
       wait: async (_id, { signal }) =>
-        new Promise((_resolve, reject) =>
+        new Promise((_resolve, reject) => {
+          entered = true;
           signal.addEventListener(
             'abort',
             () => {
@@ -1263,8 +1301,8 @@ test('MCP close aborts an active wait and shares one shutdown promise', async ()
               reject(signal.reason);
             },
             { once: true },
-          ),
-        ),
+          );
+        }),
       shutdown: async () => {
         shutdowns++;
       },
@@ -1273,7 +1311,7 @@ test('MCP close aborts an active wait and shares one shutdown promise', async ()
   );
   input.write('{"jsonrpc":"2.0","id":99,"method":"initialize","params":{}}\n');
   input.write('{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"offload_wait","arguments":{"jobId":"j"}}}\n');
-  await new Promise((resolve) => setTimeout(resolve, 5));
+  await waitUntil(() => entered, 'the wait handler');
   const first = server.close(),
     second = server.close();
   assert.strictEqual(first, second);
@@ -1330,6 +1368,7 @@ test('MCP shutdown waits for an aborting handler, writes nothing afterward, and 
   const input = new PassThrough(),
     output = new PassThrough();
   let wire = '',
+    entered = false,
     settled = false;
   output.on('data', (value) => {
     wire += value;
@@ -1337,7 +1376,8 @@ test('MCP shutdown waits for an aborting handler, writes nothing afterward, and 
   const server = createMcpServer(
     {
       wait: async (_id, { signal }) =>
-        new Promise((resolve) =>
+        new Promise((resolve) => {
+          entered = true;
           signal.addEventListener(
             'abort',
             () =>
@@ -1346,8 +1386,8 @@ test('MCP shutdown waits for an aborting handler, writes nothing afterward, and 
                 resolve({ late: true });
               }, 15),
             { once: true },
-          ),
-        ),
+          );
+        }),
       job: () => undefined,
       shutdown: async () => {},
     },
@@ -1355,7 +1395,7 @@ test('MCP shutdown waits for an aborting handler, writes nothing afterward, and 
   );
   input.write('{"jsonrpc":"2.0","id":99,"method":"initialize","params":{}}\n');
   input.write('{"jsonrpc":"2.0","id":0,"method":"tools/call","params":{"name":"offload_wait","arguments":{"jobId":"j"}}}\n');
-  await new Promise((resolve) => setTimeout(resolve, 5));
+  await waitUntil(() => entered && arrived(wire).some((value) => value.id === 99), 'the wait handler and initialize response');
   wire = '';
   await server.close();
   assert.equal(settled, true);
@@ -1369,7 +1409,7 @@ test('MCP shutdown waits for an aborting handler, writes nothing afterward, and 
   const second = createMcpServer({ job: () => undefined }, { input: secondInput, output: secondOutput });
   secondInput.write('{"jsonrpc":"2.0","id":99,"method":"initialize","params":{}}\n');
   secondInput.write('{"jsonrpc":"2.0","id":"","method":"tools/call","params":{"name":"offload_job","arguments":{}}}\n');
-  await new Promise((resolve) => setTimeout(resolve, 10));
+  await waitForResponses(() => secondWire, [99, '']);
   assert.doesNotMatch(secondWire, /unknown tool/);
   assert.match(secondWire, /"id":""/);
   const secondValues = responseValues(secondWire);
@@ -1391,7 +1431,7 @@ test('MCP shutdown waits for an aborting handler, writes nothing afterward, and 
   currentInput.write(
     `${JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'offload_job', arguments: {}, ...currentMeta } })}\n`,
   );
-  await new Promise((resolve) => setTimeout(resolve, 10));
+  await waitForResponses(() => currentWire, [1]);
   const currentUndefined = responseValues(currentWire).find((value) => value.id === 1).result;
   assert.deepEqual(currentUndefined.content, [{ type: 'text', text: 'null' }]);
   assert.equal(Object.hasOwn(currentUndefined, 'structuredContent'), false, 'current CallToolResult also omits absent structured data');
@@ -1406,7 +1446,7 @@ test('MCP shutdown waits for an aborting handler, writes nothing afterward, and 
   const legacyArray = createMcpServer({ job: () => ['x'] }, { input: legacyArrayInput, output: legacyArrayOutput });
   legacyArrayInput.write('{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}\n');
   legacyArrayInput.write('{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"offload_job","arguments":{}}}\n');
-  await new Promise((resolve) => setTimeout(resolve, 10));
+  await waitForResponses(() => legacyArrayWire, [1, 2]);
   const legacyArrayResult = responseValues(legacyArrayWire).find((value) => value.id === 2).result;
   assert.deepEqual(legacyArrayResult.content, [{ type: 'text', text: '[\n  "x"\n]' }]);
   assert.equal(Object.hasOwn(legacyArrayResult, 'structuredContent'), false, 'legacy structuredContent is object-only');
@@ -1421,7 +1461,7 @@ test('MCP shutdown waits for an aborting handler, writes nothing afterward, and 
   currentArrayInput.write(
     `${JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'offload_job', arguments: {}, ...currentMeta } })}\n`,
   );
-  await new Promise((resolve) => setTimeout(resolve, 10));
+  await waitForResponses(() => currentArrayWire, [1]);
   const currentArrayResult = responseValues(currentArrayWire).find((value) => value.id === 1).result;
   assert.deepEqual(currentArrayResult.structuredContent, ['x'], 'current MCP permits every JSON structuredContent value');
   await currentArray.close();
@@ -1536,7 +1576,7 @@ test('MCP records every tool call, including failures, in the diagnostic log', a
   input.write('{"jsonrpc":"2.0","id":0,"method":"initialize","params":{}}\n');
   call(1, 'offload_start', { task: 'secret task text', mode: 'report' });
   call(2, 'offload_wait', { jobId: 'oj-1' });
-  await new Promise((r) => setTimeout(r, 50));
+  await waitUntil(() => ['offload_start', 'offload_wait'].every((tool) => records.some((r) => r.tool === tool)), 'both diagnostic records');
   const ok = records.find((r) => r.tool === 'offload_start');
   assert.equal(ok.ok, true);
   assert.equal(ok.jobId, 'oj-1');
@@ -1582,7 +1622,7 @@ test('MCP exposes the job list options, forwards only supplied values, and keeps
   call(67, { jobId: 'j', all: true });
   call(68, { jobId: 'j', maxJobs: 5 });
   call(69, { jobId: 'j', all: false });
-  await new Promise((resolve) => setTimeout(resolve, 30));
+  await waitForResponses(() => wire, [0, 1, ...range(60, 69)]);
   const values = responseValues(wire);
   const tool = values.find((value) => value.id === 1).result.tools.find((candidate) => candidate.name === 'offload_job');
   assert.deepEqual(tool.inputSchema.properties.all, { type: 'boolean' });
@@ -1641,7 +1681,7 @@ test('MCP routes include "retrospective" to the digest, forwards only the jobs a
     { include: 'retro' },
   ];
   refused.forEach((arguments_, index) => call(80 + index, arguments_));
-  await new Promise((resolve) => setTimeout(resolve, 60));
+  await waitForResponses(() => wire, [0, 1, ...range(70, 72), ...range(80, 92)]);
   const values = responseValues(wire);
   const tool = values.find((value) => value.id === 1).result.tools.find((candidate) => candidate.name === 'offload_job');
   assert.deepEqual(tool.inputSchema.properties.include.enum, ['summary', 'diff', 'files', 'log', 'retrospective']);
@@ -1701,7 +1741,7 @@ test('the skill names exactly the capabilities, tools, parameters and CLI flags 
   const server = createMcpServer({}, { input, output });
   input.write('{"jsonrpc":"2.0","id":0,"method":"initialize","params":{}}\n');
   input.write('{"jsonrpc":"2.0","id":1,"method":"tools/list"}\n');
-  await new Promise((resolve) => setTimeout(resolve, 30));
+  await waitForResponses(() => wire, [1]);
   const tools = new Map(
     responseValues(wire)
       .find((value) => value.id === 1)
@@ -1829,9 +1869,9 @@ test('MCP answers an oversized tool result with a small error and keeps serving'
   input.write(
     '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"offload_job","arguments":{"jobId":"j","include":"files"}}}\n',
   );
-  await new Promise((resolve) => setTimeout(resolve, 100));
+  await waitForResponses(() => wire, [1]);
   input.write('{"jsonrpc":"2.0","id":2,"method":"tools/list"}\n');
-  await new Promise((resolve) => setTimeout(resolve, 100));
+  await waitForResponses(() => wire, [2]);
   const frames = wire
     .trim()
     .split('\n')
@@ -1867,12 +1907,8 @@ test('MCP retries a failed skill-catalog load instead of caching the failure', a
   );
   const frameFor = async (id) => {
     input.write(`${JSON.stringify({ jsonrpc: '2.0', id, method: 'skills/list', params: {} })}\n`);
-    await new Promise((resolve) => setTimeout(resolve, 50));
-    return wire
-      .trim()
-      .split('\n')
-      .map((line) => JSON.parse(line))
-      .find((frame) => frame.id === id);
+    await waitForResponses(() => wire, [id]);
+    return arrived(wire).find((frame) => frame.id === id);
   };
   input.write('{"jsonrpc":"2.0","id":0,"method":"initialize","params":{}}\n');
   assert.equal((await frameFor(1)).error.code, -32603);
@@ -1901,16 +1937,8 @@ test('a real 2.5 MB diff over MCP arrives in frames the transport accepts, and p
   );
   input.write('{"jsonrpc":"2.0","id":0,"method":"initialize","params":{}}\n');
   const frames = async (id) => {
-    for (let wait = 0; wait < 200; wait++) {
-      const found = wire
-        .trim()
-        .split('\n')
-        .map(JSON.parse)
-        .find((frame) => frame.id === id);
-      if (found) return found;
-      await new Promise((resolve) => setTimeout(resolve, 10));
-    }
-    assert.fail(`no response to ${id}`);
+    await waitForResponses(() => wire, [id]);
+    return arrived(wire).find((frame) => frame.id === id);
   };
   const call = (id, args) =>
     input.write(`${JSON.stringify({ jsonrpc: '2.0', id, method: 'tools/call', params: { name: 'offload_job', arguments: args } })}\n`);
