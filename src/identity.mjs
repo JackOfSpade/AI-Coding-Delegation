@@ -92,6 +92,8 @@ export const RUNTIME_CAPABILITIES = Object.freeze({
   applyThenVerifyFormat: true,
   noEditBudgetContinue: true,
   readCostWarning: true,
+  reportFinalizeObservedTokens: true,
+  reportNotDoneReminder: true,
   startTestOutputSuggestion: true,
   inferredTestOutputTolerance: true,
   unknownScopeBlockers: true,

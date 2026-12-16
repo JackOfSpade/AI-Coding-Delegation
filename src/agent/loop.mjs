@@ -99,8 +99,17 @@ const CAPPED_IMPLEMENTATION_RECOVERY_REMINDER = 'Continue implementation using a
 // appended to the durable transcript. It is the entire trusted request after
 // that transcript can no longer fit the remaining finite budget.
 const BUDGET_FINISH_RECOVERY_MESSAGE = 'Call the finish tool now.';
-const REPORT_FINISH_MESSAGE =
-  'The report budget is nearly exhausted. Stop reading now. Call finish as the sole tool call with a detailed report of findings already gathered, including uncertainties and unfinished work. Limits: summary is 1-2 sentences, at most 1500 characters; everything else goes in report, even if incomplete; concerns and testsRun are arrays of short strings.';
+const REPORT_FINISH_TAIL =
+  'Call finish as the sole tool call with a detailed report of findings already gathered, including uncertainties and unfinished work. Limits: summary is 1-2 sentences, at most 1500 characters; everything else goes in report, even if incomplete; concerns and testsRun are arrays of short strings.';
+const usd2 = (value) => `$${Math.max(0, value).toFixed(2)}`;
+const REPORT_FINISH_MESSAGE = (reason) =>
+  reason.kind === 'turns'
+    ? `This is the end of the turn cap (turn ${reason.turn} of ${reason.maxTurns}). Stop reading now. ${REPORT_FINISH_TAIL}`
+    : `Stop reading now: another read plus the final report no longer fit the ${usd2(reason.remainingUsd)} remaining of ${usd2(reason.maxUsd)} maxUsd (the size of the retained context drives the reservation). The money remaining is not zero, so in concerns describe this limit accurately rather than saying the budget was spent. ${REPORT_FINISH_TAIL}`;
+const REPORT_NOT_DONE_NUDGE = ({ criteria, turn, maxTurns, remainingUsd, maxUsd }) =>
+  `Your review packet marks requirement(s) ${criteria.join(', ')} as not_done, but plenty of budget is left: turn ${turn} of ${maxTurns} used${
+    maxUsd === Infinity ? '' : `, ${usd2(remainingUsd)} of ${usd2(maxUsd)} remaining`
+  }. If the missing work can be done with more reading, do it and call finish again. If it really cannot, call finish again alone and say why in concerns. This reminder is not repeated.`;
 const REPORT_UNREAD_PATHS_NUDGE = (paths) =>
   `Before finishing, read these declared relevantPaths files (or explain in finish.concerns why each cannot be read): ${paths.join(', ')}. Use read_file with lineNumbers:true for exact citation lines. Then call finish.`;
 // The one retry a report finalization gets when the output cap cut its finish.
@@ -394,6 +403,43 @@ function reserveRequestBudget(table, models, messages, ...request) {
       : reservation;
   }
   return combined ?? null;
+}
+
+function worstRates(table, model) {
+  const spec = resolveModel(table, model);
+  if (!spec) return null;
+  const rates = spec.usd_per_1m;
+  const worst = (kind) => Math.max(...Object.values(rates[kind] || {}).map(Number));
+  const inputRate = Math.max(worst('input_cache_miss'), rates.input_cache_write ? worst('input_cache_write') : 0);
+  const outputRate = worst('output');
+  return Number.isFinite(inputRate) && Number.isFinite(outputRate) ? { inputRate, outputRate } : null;
+}
+
+// Upper bound for one more report read request. Uses the provider-counted input
+// of the previous request plus the bytes appended since, never more than the
+// byte-based estimate. Null when some route cannot be priced.
+function reportNextReadUsd(table, models, snapshot, tools, observation) {
+  let worstUsd = 0;
+  for (const { model, replaysOpenAIReasoning } of models) {
+    const rates = worstRates(table, model);
+    if (!rates) return null;
+    const routeMessages = replaysOpenAIReasoning ? snapshot : withoutOpenAIReasoning(snapshot);
+    const bytes = reserveForModel(table, model, routeMessages, tools, Infinity);
+    if (!bytes) return null;
+    let inputTokens = bytes.inputTokens;
+    if (observation && observation.length <= routeMessages.length) {
+      try {
+        const appended = routeMessages.slice(observation.length);
+        const added = appended.reduce((sum, message) => sum + Buffer.byteLength(JSON.stringify(message), 'utf8') + 16, 0);
+        inputTokens = Math.min(inputTokens, observation.inputTokens + added);
+      } catch {
+        // keep the byte-based estimate
+      }
+    }
+    const usd = (inputTokens * rates.inputRate) / 1_000_000 + (MAX_FINITE_REQUEST_OUTPUT_TOKENS * rates.outputRate) / 1_000_000;
+    worstUsd = Math.max(worstUsd, usd);
+  }
+  return worstUsd;
 }
 
 const MAX_BUDGET_DIAGNOSTIC_NUMBER = 10_000_000_000;
@@ -759,6 +805,34 @@ export class AgentLoop {
     );
     let reportFinalizationUsed = false;
     let totalUsage = this.meter.usage;
+    // Provider-counted input of the latest request, for the report finalization bound.
+    let reportObs;
+    let reportNotDoneNudgeUsed = false;
+    // A report finish declined by the not_done reminder, kept in case the run ends without another.
+    let declinedFinish;
+    // Output a read request may use and still leave the finish request affordable.
+    let reportReadMaxTokens;
+    const reportUsdFinalize = () => {
+      reportReadMaxTokens = undefined;
+      if (!this.reportMode || this.maxUsd === Infinity) return false;
+      const models = this.#currentReservationModels();
+      const snapshot = this.context.snapshot();
+      const obs =
+        reportObs && reportObs.stage === this.provider.stage && reportObs.raw && reportObs.inputTokens > 0 ? reportObs : undefined;
+      const next = reportNextReadUsd(this.meter.table, models, snapshot, this.toolDefinitions, obs);
+      if (next === null) return true;
+      const finishReservation = reserveRequestBudget(
+        this.meter.table,
+        models,
+        snapshot,
+        this.toolDefinitions.filter((tool) => tool.function.name === 'finish'),
+        this.maxUsd - this.meter.usd - next,
+      );
+      if (!finishReservation || finishReservation.maxTokens < MAX_FINITE_REQUEST_OUTPUT_TOKENS) return true;
+      reportReadMaxTokens = finishReservation.maxTokens;
+      return false;
+    };
+    const reportLastReadTurn = this.maxTurns >= 3 ? this.maxTurns - 1 : this.maxTurns;
     const responseModels = new Set();
     let providerFinishReason;
     const modelMeta = () => {
@@ -803,6 +877,25 @@ export class AgentLoop {
             },
           };
     const outcome = (rawStatus, turn, rawExtra = {}) => {
+      if (declinedFinish !== undefined && rawStatus !== 'DONE' && rawStatus !== 'CANCELLED' && rawStatus !== 'STOPPED') {
+        const {
+          error: _error,
+          failureKind: _failureKind,
+          budgetCap: _budgetCap,
+          budgetReservation: _budgetReservation,
+          toolFailure: _toolFailure,
+          finishProblems: _finishProblems,
+          ...rest
+        } = rawExtra;
+        const finish = {
+          ...declinedFinish,
+          concerns: [
+            ...declinedFinish.concerns.slice(0, SALVAGE_CONCERN_LIMIT),
+            `The run ended (${rawStatus}) after the not_done reminder; this is the report delivered before it.`,
+          ],
+        };
+        return { status: 'DONE', turn, usage: totalUsage, costUsd: this.meter.usd, ...rest, finish, ...modelMeta() };
+      }
       const { status, extra } = withPendingDraft(rawStatus, rawExtra);
       return { status, turn, usage: totalUsage, costUsd: this.meter.usd, ...extra, ...modelMeta() };
     };
@@ -861,25 +954,19 @@ export class AgentLoop {
           return outcome('BUDGET', turn - 1, { error: 'Report finalization did not finish', budgetCap: 'reservation' });
         const reportFinalizeRetryTurn = reportFinalizeRetry === 'pending';
         if (reportFinalizeRetryTurn) reportFinalizeRetry = 'used';
-        const reportReadReservation =
-          this.reportMode && this.maxUsd !== Infinity
-            ? reserveRequestBudget(
-                this.meter.table,
-                this.#currentReservationModels(),
-                this.context.snapshot(),
-                this.toolDefinitions,
-                (this.maxUsd - this.meter.usd) / 2,
-              )
-            : undefined;
-        const lastReadTurn = this.maxTurns >= 3 ? this.maxTurns - 1 : this.maxTurns;
-        const reportFinalizing =
-          this.reportMode &&
-          !reportFinalizationUsed &&
-          (turn >= lastReadTurn ||
-            (this.maxUsd !== Infinity && (!reportReadReservation || reportReadReservation.maxTokens < MAX_FINITE_REQUEST_OUTPUT_TOKENS)));
+        reportReadMaxTokens = undefined;
+        const reportTurnCap = this.reportMode && !reportFinalizationUsed && turn >= reportLastReadTurn;
+        const reportFinalizing = this.reportMode && !reportFinalizationUsed && (reportTurnCap || reportUsdFinalize());
         if (reportFinalizing) {
           reportFinalizationUsed = true;
-          this.context.add({ role: 'user', content: REPORT_FINISH_MESSAGE });
+          this.context.add({
+            role: 'user',
+            content: REPORT_FINISH_MESSAGE(
+              reportTurnCap
+                ? { kind: 'turns', turn, maxTurns: this.maxTurns }
+                : { kind: 'usd', remainingUsd: this.maxUsd - this.meter.usd, maxUsd: this.maxUsd },
+            ),
+          });
           await this.context.flush();
           await this.progress?.({ turn, action: 'report_budget_finalize' });
         }
@@ -1060,8 +1147,8 @@ export class AgentLoop {
               : (maxTokens ??
                 (forcedImplementationFocus ? Math.min(reservation.maxTokens, MAX_FINITE_REQUEST_OUTPUT_TOKENS) : reservation.maxTokens));
         }
-        if (reportReadReservation && !reportFinalizing && !reportFinalizeRetryTurn)
-          maxTokens = Math.min(maxTokens ?? MAX_REQUEST_OUTPUT_TOKENS, reportReadReservation.maxTokens);
+        if (reportReadMaxTokens !== undefined && !reportFinalizing && !reportFinalizeRetryTurn)
+          maxTokens = Math.min(maxTokens ?? MAX_REQUEST_OUTPUT_TOKENS, reportReadMaxTokens);
         try {
           // A request can spend its whole provider-attempt timeout without a
           // streamed token or tool result. Mark that safe waiting state before
@@ -1226,6 +1313,13 @@ export class AgentLoop {
               this.meter.add(usage, usageModel, at);
               usageCharges.push({ usage, model: usageModel, at, provisional: responseModel === undefined });
               totalUsage = this.meter.usage;
+              reportObs = {
+                turn,
+                stage: turnRouteStage,
+                raw: messagesForTurn === rawMessagesForTurn,
+                length: rawMessagesForTurn.length,
+                inputTokens: (reportObs?.turn === turn ? reportObs.inputTokens : 0) + usage.inputTokens,
+              };
               await this.progress?.({ turn, usage: totalUsage, costUsd: this.meter.usd, action: 'provider_usage' });
             }
           }
@@ -1861,6 +1955,56 @@ export class AgentLoop {
           await settleCappedImplementationRecovery();
           await this.progress?.({ turn, usage: totalUsage, costUsd: this.meter.usd, action: 'report_detail_request' });
           continue;
+        }
+        if (
+          this.reportMode &&
+          finishIndex !== -1 &&
+          !reportNotDoneNudgeUsed &&
+          !budgetFinishRecovery &&
+          !reportFinalizationUsed &&
+          !malformedPacketDropped &&
+          Array.isArray(parsed[finishIndex]?.reviewPacket?.requirements) &&
+          turn < this.maxTurns / 2 &&
+          (this.maxUsd === Infinity || this.maxUsd - this.meter.usd > this.maxUsd / 2)
+        ) {
+          const criteria = parsed[finishIndex].reviewPacket.requirements
+            .filter((entry) => entry?.status === 'not_done')
+            .map((entry) => entry.criterion);
+          if (criteria.length && !(turn + 1 >= reportLastReadTurn) && !reportUsdFinalize()) {
+            reportNotDoneNudgeUsed = true;
+            const args = parsed[finishIndex];
+            declinedFinish = {
+              summary: args.summary,
+              ...(args.report !== undefined ? { report: args.report } : {}),
+              concerns: [
+                ...(args.concerns ?? []),
+                ...(args.untouchedPaths ?? []).map(({ path, reason }) => `Unchanged ${path}: ${reason}`),
+              ],
+              testsRun: args.testsRun ?? [],
+              ...(args.untouchedPaths ? { untouchedPaths: args.untouchedPaths } : {}),
+              ...(args.reviewPacket !== undefined ? { reviewPacket: args.reviewPacket } : {}),
+              ...(reviewPacketCheck ? { reviewPacketCheck } : {}),
+            };
+            await this.context.addBatch([
+              assistant,
+              {
+                role: 'tool',
+                tool_call_id: calls[finishIndex].id,
+                name: 'finish',
+                content: REPORT_NOT_DONE_NUDGE({
+                  criteria,
+                  turn,
+                  maxTurns: this.maxTurns,
+                  remainingUsd: this.maxUsd - this.meter.usd,
+                  maxUsd: this.maxUsd,
+                }),
+              },
+            ]);
+            await this.context.flush();
+            await settleCappedImplementationRecovery();
+            await this.progress?.({ turn, usage: totalUsage, costUsd: this.meter.usd, action: 'report_not_done_nudge' });
+            continue;
+          }
         }
         this.context.add(assistant);
         await this.context.flush();

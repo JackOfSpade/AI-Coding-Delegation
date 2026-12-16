@@ -159,6 +159,8 @@ test('MCP lists exact tools, initializes, pings and dispatches', async () => {
     applyThenVerifyFormat: true,
     noEditBudgetContinue: true,
     readCostWarning: true,
+    reportFinalizeObservedTokens: true,
+    reportNotDoneReminder: true,
     startTestOutputSuggestion: true,
     inferredTestOutputTolerance: true,
     unknownScopeBlockers: true,

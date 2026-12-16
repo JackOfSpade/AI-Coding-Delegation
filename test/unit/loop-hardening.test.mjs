@@ -6090,3 +6090,171 @@ test('a write-mode finish without a report is not asked for one', async () => {
   assert.equal(requests.length, 1);
   assert.deepEqual(invoked, ['finish']);
 });
+
+// Report finalization from provider-counted tokens, and the not_done reminder.
+const reportScriptRun = async (script, { maxUsd = 10, maxTurns = 40, read = () => 'small result', ...extra } = {}) => {
+  const rates = { peak: 1, off_peak: 1 };
+  const pricing = { models: { mock: { usd_per_1m: { input_cache_hit: rates, input_cache_miss: rates, output: rates } } } };
+  const requests = [];
+  const progress = [];
+  let reads = 0;
+  const result = await new AgentLoop({
+    provider: {
+      async *chat(request) {
+        requests.push(structuredClone(request));
+        const step = script[requests.length - 1];
+        if (!step) throw new Error('script exhausted');
+        if (step.throws) throw step.throws;
+        yield { model: 'mock', toolCalls: step.calls };
+        yield { usage: step.usage ?? { inputTokens: 100, outputTokens: 20 } };
+      },
+    },
+    model: 'mock',
+    pricing,
+    maxUsd,
+    maxTurns,
+    reportMode: true,
+    progress: async (event) => {
+      if (event.action) progress.push(event.action);
+    },
+    toolDefinitions: availableToolDefinitions({ readOnly: true }),
+    tools: { execute: async (name, args) => (name === 'finish' ? { finish: args } : read(reads++)) },
+    ...extra,
+  }).run({ task: 'Survey the repository' });
+  return { result, requests, progress };
+};
+const notDonePacket = (...statuses) => ({
+  requirements: statuses.map((status, i) => ({ criterion: i + 1, status, evidence: 'x' })),
+  claims: [{ claim: 'c', path: 'a.txt', startLine: 1, endLine: 1, quote: 'a verbatim quote' }],
+  uncertain: ['none'],
+});
+const packetFinish = (summary, ...statuses) =>
+  call('finish', JSON.stringify({ summary, report: `Report ${summary}.`, reviewPacket: notDonePacket(...statuses) }), `f-${summary}`);
+const passingCheck = { checkReviewPacket: async () => ({ status: 'passed', defects: [], claims: 1, verifiedClaims: 1 }) };
+
+test('report finalization uses provider-counted input tokens, not one token per context byte', async () => {
+  const big = 'x'.repeat(100_000);
+  const { result, requests, progress } = await reportScriptRun(
+    [
+      { calls: [call('read_file', '{"path":"a"}', 'r1')] },
+      // Few real tokens but a large bill (output) leaves $0.18 of $0.50: the old half-remaining byte rule trips here.
+      { calls: [call('read_file', '{"path":"b"}', 'r2')], usage: { inputTokens: 20_000, outputTokens: 300_000 } },
+      { calls: [call('finish', '{"summary":"ok","report":"Findings."}', 'f')] },
+    ],
+    { maxUsd: 0.5, read: (n) => (n === 0 ? big : 'small') },
+  );
+  assert.equal(result.status, 'DONE');
+  assert.equal(requests.length, 3);
+  assert.ok(
+    requests[2].tools.some((tool) => tool.function.name === 'read_file'),
+    'the third request still offers read tools',
+  );
+  assert.ok(!progress.includes('report_budget_finalize'));
+});
+
+test('report finalization states the remaining USD when a read plus the finish no longer fit', async () => {
+  const { result, requests, progress } = await reportFinalizationRun([call('finish', '{"summary":"s","report":"Findings."}')]);
+  assert.equal(result.status, 'DONE');
+  assert.ok(progress.includes('report_budget_finalize'));
+  const notice = requests[1].messages.at(-1).content;
+  assert.match(notice, /Stop reading now/);
+  assert.match(notice, /\$0\.20 remaining of \$0\.20 maxUsd/);
+  assert.match(notice, /size of the retained context/);
+  assert.match(notice, /not zero/);
+  assert.doesNotMatch(notice, /budget is nearly exhausted/);
+});
+
+test('report finalization at the turn cap names the turn cap, not money', async () => {
+  const { requests } = await reportFinalizationRun([call('finish', '{"summary":"s","report":"Findings."}')], { maxUsd: 100, maxTurns: 3 });
+  const notice = requests[1].messages.at(-1).content;
+  assert.match(notice, /end of the turn cap \(turn 2 of 3\)/);
+  assert.match(notice, /Stop reading now/);
+  assert.doesNotMatch(notice, /remaining of/);
+  assert.doesNotMatch(notice, /budget is nearly exhausted/);
+});
+
+test('a not_done finish with plenty of turns and USD left is declined once with the figures', async () => {
+  const { result, requests, progress } = await reportScriptRun(
+    [{ calls: [packetFinish('first', 'done', 'not_done')] }, { calls: [packetFinish('second', 'done', 'not_done')] }],
+    passingCheck,
+  );
+  assert.equal(result.status, 'DONE');
+  assert.equal(requests.length, 2);
+  assert.equal(result.finish.summary, 'second');
+  assert.equal(progress.filter((action) => action === 'report_not_done_nudge').length, 1);
+  const reminder = requests[1].messages.at(-1).content;
+  assert.match(reminder, /requirement\(s\) 2 as not_done/);
+  assert.match(reminder, /turn 1 of 40 used/);
+  assert.match(reminder, /\$10\.00 of \$10\.00 remaining/);
+  assert.match(reminder, /call finish again alone and say why in concerns/);
+});
+
+test('no not_done reminder past half the turns or half the USD, or for done and partial requirements', async () => {
+  const late = await reportScriptRun(
+    [{ calls: [call('read_file', '{"path":"a"}', 'r1')] }, { calls: [packetFinish('late', 'not_done')] }],
+    {
+      ...passingCheck,
+      maxTurns: 4,
+    },
+  );
+  assert.equal(late.requests.length, 2);
+  assert.ok(!late.progress.includes('report_not_done_nudge'));
+  assert.equal(late.result.finish.summary, 'late');
+  const poor = await reportScriptRun(
+    [
+      { calls: [call('read_file', '{"path":"a"}', 'r1')], usage: { inputTokens: 10, outputTokens: 600_000 } },
+      { calls: [packetFinish('poor', 'not_done')] },
+    ],
+    { ...passingCheck, maxUsd: 1 },
+  );
+  assert.equal(poor.requests.length, 2);
+  assert.ok(!poor.progress.includes('report_not_done_nudge'));
+  assert.equal(poor.result.finish.summary, 'poor');
+  const fine = await reportScriptRun([{ calls: [packetFinish('fine', 'done', 'partial')] }], passingCheck);
+  assert.equal(fine.requests.length, 1);
+  assert.ok(!fine.progress.includes('report_not_done_nudge'));
+  assert.equal(fine.result.status, 'DONE');
+});
+
+test('a declined not_done finish is returned as DONE when the next turn ends without an accepted finish', async () => {
+  const { result, requests, progress } = await reportScriptRun(
+    [
+      { calls: [packetFinish('kept', 'not_done')] },
+      { throws: new ProviderError('Chat request failed', { kind: 'http', status: 503, attempts: 1 }) },
+    ],
+    passingCheck,
+  );
+  assert.equal(requests.length, 2);
+  assert.ok(progress.includes('report_not_done_nudge'));
+  assert.equal(result.status, 'DONE');
+  assert.equal(result.error, undefined);
+  assert.equal(result.finish.summary, 'kept');
+  assert.equal(result.finish.report, 'Report kept.');
+  assert.deepEqual(result.finish.reviewPacket.requirements, [{ criterion: 1, status: 'not_done', evidence: 'x' }]);
+  assert.equal(result.finish.reviewPacketCheck.status, 'passed');
+  assert.deepEqual(result.finish.testsRun, []);
+});
+
+test('a report read request may not spend the output the finish request needs', async () => {
+  const price = (value) => ({ peak: value, off_peak: value });
+  const requests = [];
+  await new AgentLoop({
+    provider: {
+      async *chat(request) {
+        requests.push(request);
+        yield { model: 'mock', toolCalls: [call('finish', JSON.stringify({ summary: 'Done.', report: 'Findings.' }))] };
+        yield { usage: { inputTokens: 100, outputTokens: 20 } };
+      },
+    },
+    model: 'mock',
+    pricing: { models: { mock: { usd_per_1m: { input_cache_hit: price(1), input_cache_miss: price(1), output: price(20) } } } },
+    maxUsd: 0.2,
+    maxTurns: 80,
+    reportMode: true,
+    toolDefinitions: availableToolDefinitions({ readOnly: true }),
+    tools: { execute: async (_name, args) => ({ finish: args }) },
+  }).run({ task: 'Survey the repository' });
+  // $0.20 buys about 9,900 output tokens; 4,096 of them stay reserved for one
+  // more read, so this request gets only what still leaves a finish affordable.
+  assert.ok(requests[0].max_tokens >= 4096 && requests[0].max_tokens < 6000, String(requests[0].max_tokens));
+});
