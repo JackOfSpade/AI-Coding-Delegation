@@ -195,6 +195,12 @@ function spellings(path) {
   return [...new Set(found)];
 }
 
+/** The narrowest extraWritable glob for a denied worktree path: a mktemp template covers its random suffix, else the exact path. */
+export function deniedWriteGlob(rel) {
+  if (typeof rel !== 'string' || !rel || rel === '.' || rel.startsWith('/') || /[*?[\]{}\\]/.test(rel)) return undefined;
+  return /X{3,}$/.test(rel) ? rel.replace(/X{3,}$/, '**') : rel;
+}
+
 /**
  * Decide whether a failed verifier run failed because of its *environment*
  * (a dependency, executable, or path the worker could not have supplied)
@@ -288,6 +294,7 @@ export function classifyVerifierEnvironment(verify, { workspacePath, writeScope 
     let ownedByWorker = false;
     let insideWorkspace = false;
     let gitPointer = false;
+    let relPath = '';
     search: for (const candidate of spellings(path)) {
       for (const root of roots) {
         const paths = pathApi(root);
@@ -295,6 +302,7 @@ export function classifyVerifierEnvironment(verify, { workspacePath, writeScope 
         const rel = paths.relative(root, candidate);
         if (rel === '' || rel.startsWith('..') || paths.isAbsolute(rel)) continue;
         insideWorkspace = true;
+        relPath = rel.split(paths.sep).join('/');
         gitPointer = rel === '.git';
         try {
           ownedByWorker = matchesAny(rel.split(paths.sep).join('/'), writeScope, { platform: paths === win32 ? 'win32' : 'linux' });
@@ -333,8 +341,18 @@ export function classifyVerifierEnvironment(verify, { workspacePath, writeScope 
     // an interpreter denial for a Python command.
     if (!ownedByWorker && !insideWorkspace && (INTERPRETER_PATH.test(path) || (/\/bin\/?$/.test(path) && PYTHON_COMMAND.test(testCommand))))
       denied ??= { kind: 'permission-denied', cause: 'interpreter-startup', detail: interpreterDetail(path) };
-    else if (!ownedByWorker)
-      denied ??= { kind: 'permission-denied', detail: `permission denied outside the job's write scope: ${clip(path)}` };
+    else if (!ownedByWorker) {
+      const glob = insideWorkspace ? deniedWriteGlob(relPath) : undefined;
+      denied ??= {
+        kind: 'permission-denied',
+        detail: `permission denied outside the job's write scope: ${clip(path)}${
+          glob
+            ? `; the suite writes inside the worktree outside ownedPaths: re-start with extraWritable ${JSON.stringify([glob])} (writable to the worker and verifier, never integrated), or verify with offload_apply applyThenVerify + applyThenVerifyIn "scratch"`
+            : ''
+        }`,
+        ...(glob ? { extraWritable: [glob] } : {}),
+      };
+    }
   }
   // An interpreter that dies at startup names no path: its standard library was
   // unreadable, which is the same undeclared-interpreter denial.

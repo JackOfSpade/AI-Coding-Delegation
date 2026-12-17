@@ -534,20 +534,32 @@ function writeFindings(text, file, { repoPath, writeScope }) {
       ...(globLiteral(target.path) ? { extraWritable: glob } : {}),
     });
   };
-  if (file === 'testCommand') {
+  if (file === 'testCommand' || file.endsWith('.sh')) {
     const { segments } = commandSegments(text);
     for (const words of segments) {
-      const name = posix.basename(words[0] ?? '');
+      // `dir=$(mktemp -d ...)` and `` `mktemp` `` still run mktemp; only the leading word can name the command.
+      const lead = (words[0] ?? '').replace(/^(?:[A-Za-z_]\w*=)?(?:\$\(|`)?/, '');
+      const name = posix.basename(lead);
       if (name !== 'mktemp' && name !== 'mkdir') continue;
-      for (const word of words.slice(1)) {
-        const value = word.replace(/^--tmpdir=/, '');
+      const operands = words.slice(1);
+      // `-t` / `--tmpdir` make a relative mktemp template TMPDIR-based (writable); otherwise it is the working directory.
+      const tmpdirBased = operands.some((word) => word === '-t' || /^-[A-Za-z]*t[A-Za-z]*$/.test(word) || word.startsWith('--tmpdir'));
+      for (const word of operands) {
+        // A closing `)` of `$(mktemp ...)` or a backtick is part of the word, not the template.
+        const value = word.replace(/^--tmpdir=/, '').replace(/[)`]+$/, '');
         if (value.startsWith('-')) continue;
         // Shell expansion ($VAR, $(..), backticks, ~) is not resolved statically, so a relative operand is not a repo-relative
-        // literal. An absolute operand keeps its literal prefix (/tmp/$USER-x is still a system-temp write).
-        if (!value.startsWith('/') && /[$`]|^~/.test(value)) continue;
-        const target = resolvePathExpression(JSON.stringify(value), { file, text });
-        // A relative mktemp operand is a template, often TMPDIR-based (-t).
-        if (name === 'mkdir' || target?.kind === 'system') add(name, text.indexOf(word), target, false);
+        // literal. An absolute operand keeps its literal prefix (/tmp/$USER-x is still a system-temp write). $PWD is the
+        // repo root for a suite run from it.
+        const operand = value.replace(/^\$\{?PWD\}?\//, './');
+        if (!operand.startsWith('/') && /[$`]|^~/.test(operand)) continue;
+        const template = name === 'mktemp' ? /X{3,}$/.exec(operand) : null;
+        const target = resolvePathExpression(JSON.stringify(template ? operand.slice(0, template.index) : operand), { file, text });
+        if (!target) continue;
+        if (name === 'mkdir') add(name, text.indexOf(word), target, false);
+        else if (target.kind === 'system') add(name, text.indexOf(word), target, !!template);
+        // A relative mktemp template without -t is created in the working directory, i.e. the worktree.
+        else if (target.kind === 'repo' && template && !tmpdirBased) add(name, text.indexOf(word), target, true);
       }
     }
     return findings;
@@ -1163,7 +1175,8 @@ function scanVerifier({ repoPath, testCommand, denyRead = [], writeScope, ownedP
     }
     // Only test code is weighed; data and fixture files a named directory holds are not.
     if (!resolvedFiles.has(path) && named.has(path) && TEST_CODE.test(path)) commandBytes += Buffer.byteLength(text);
-    if (!resolvedFiles.has(path) && TEST_CODE.test(path)) block(writeFindings(text, path, { repoPath: policy.repoPath, writeScope }));
+    if (!resolvedFiles.has(path) && (TEST_CODE.test(path) || path.endsWith('.sh')))
+      block(writeFindings(text, path, { repoPath: policy.repoPath, writeScope }));
     // Every file, helpers included: a listener they import may run too.
     if (!listeners.has(path)) listeners.set(path, listenerCandidates(text, path));
     resolvedFiles.add(path);

@@ -604,3 +604,29 @@ test('a Python startup that cannot read the random device is classified with a r
   const node = classifyVerifierEnvironment(ran('node check.js', startup, { code: 134 }));
   assert.notEqual(node?.cause, 'random-device-denied');
 });
+
+test('a denied worktree mktemp template names the exact extraWritable glob', () => {
+  const workspace = realpathSync(mkdtempSync(join(tmpdir(), 'offload-venv-')));
+  try {
+    const run = (path) =>
+      classifyVerifierEnvironment(failed(`mktemp: mkdtemp failed on ${path}: Permission denied`), {
+        workspacePath: workspace,
+        writeScope: ['src/**'],
+      });
+    const template = run(`${workspace}/.coord-career-XXXXXX`);
+    assert.equal(template.kind, 'permission-denied');
+    assert.deepEqual(template.extraWritable, ['.coord-career-**']);
+    assert.match(template.detail, /re-start with extraWritable \[".coord-career-\*\*"\]/);
+    assert.match(template.detail, /applyThenVerifyIn "scratch"/);
+    assert.deepEqual(run(`${workspace}/out/report.json`).extraWritable, ['out/report.json']);
+    // Outside the worktree there is no worktree glob to declare.
+    const outside = classifyVerifierEnvironment(failed("Error: EPERM: operation not permitted, mkdir '/Users/me/other/.cache'"), {
+      workspacePath: workspace,
+      writeScope: ['src/**'],
+    });
+    assert.equal(outside.extraWritable, undefined);
+    assert.doesNotMatch(outside.detail, /extraWritable/);
+  } finally {
+    rmSync(workspace, { recursive: true, force: true });
+  }
+});

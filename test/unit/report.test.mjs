@@ -2350,3 +2350,22 @@ test('a permission-denied VERIFY_ENV_FAILED with mustRunFix offers the scratch a
   );
   assert.equal(other.includes('A re-run needs extraWritable'), false);
 });
+
+test('a permission-denied failure with a runtime glob names extraWritable and a scratch applyThenVerify first in next:', () => {
+  const report = compactReport({
+    id: 'oj-glob',
+    status: 'VERIFY_ENV_FAILED',
+    workspacePath: '/w',
+    testCommand: 'bash scripts/check.sh',
+    files: [{ path: 'src/a.js', status: 'M' }],
+    verifyEnvironment: {
+      kind: 'permission-denied',
+      detail: "permission denied outside the job's write scope: /w/.coord-career-XXXXXX",
+      extraWritable: ['.coord-career-**'],
+    },
+    verify: { command: 'bash scripts/check.sh', verdict: 'FAIL', result: { code: 1, sandbox: 'macos' } },
+  });
+  assert.match(report, /A re-run needs extraWritable \[".coord-career-\*\*"\]/);
+  const next = report.split('\n').find((line) => line.startsWith('next:'));
+  assert.match(next, /applyThenVerify `bash scripts\/check\.sh`.*"scratch"/);
+});

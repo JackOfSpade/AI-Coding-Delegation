@@ -2127,3 +2127,25 @@ test('mustRunFix is absent for a non-owned blocker and for a system-temp-write b
   assert.equal(owned.mustRunFix, undefined);
   assert.equal(verifierBlockingMessage(owned).includes('verifier fix:'), false);
 });
+
+test('a shell test script that mktemps a relative template outside the write scope is blocked with the exact glob', (t) => {
+  const { root, write } = fixture(t);
+  write('package.json', JSON.stringify({ scripts: { test: 'bash scripts/check.sh' } }));
+  write('scripts/check.sh', '#!/bin/bash\nset -e\ndir=$(mktemp -d ./.coord-career-XXXXXX)\ntrap "rm -rf $dir" EXIT\necho ok\n');
+  const result = preflightVerifier({ repoPath: root, testCommand: 'bash scripts/check.sh', writeScope: ['src/**'] });
+  assert.equal(result.status, 'blocking');
+  const finding = result.blocking.find((f) => f.path === 'scripts/check.sh');
+  assert.equal(finding.code, 'temp-outside-scope');
+  assert.equal(finding.line, 3);
+  assert.equal(finding.extraWritable, '.coord-career-**');
+  // The same call in testCommand itself, with $PWD, is the same blocker.
+  const inline = preflightVerifier({ repoPath: root, testCommand: 'mktemp -d "$PWD/.coord-career-XXXXXX"', writeScope: ['src/**'] });
+  assert.equal(inline.blocking?.[0]?.extraWritable, '.coord-career-**');
+  // Declaring the glob (or using -t / TMPDIR) clears it.
+  assert.equal(
+    preflightVerifier({ repoPath: root, testCommand: 'bash scripts/check.sh', writeScope: ['src/**', '.coord-career-**'] }).blocking,
+    undefined,
+  );
+  assert.equal(preflightVerifier({ repoPath: root, testCommand: 'mktemp -d -t coord-XXXXXX', writeScope: [] }).blocking, undefined);
+  assert.equal(preflightVerifier({ repoPath: root, testCommand: 'mktemp -d "$ROOT/.x-XXXXXX"', writeScope: [] }).blocking, undefined);
+});

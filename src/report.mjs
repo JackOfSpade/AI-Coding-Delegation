@@ -160,7 +160,16 @@ function nextActionLines(job, { reportMode, violations, files, continuationReaso
 /** The mustRunFix of a job whose VERIFY_ENV_FAILED came from a permission denial. */
 function scratchFix(job, environmentFailure) {
   if (job.status !== 'VERIFY_ENV_FAILED' || environmentFailure?.kind !== 'permission-denied') return undefined;
-  return mustRunFixOf(job.verifierPreflight);
+  const preflight = mustRunFixOf(job.verifierPreflight);
+  if (preflight) return preflight;
+  // No start-time finding: the denial itself names the worktree path, so the glob comes from the run.
+  const globs = Array.isArray(environmentFailure.extraWritable)
+    ? environmentFailure.extraWritable.filter((glob) => typeof glob === 'string' && glob)
+    : [];
+  if (!globs.length) return undefined;
+  const command =
+    typeof job.testCommand === 'string' && job.testCommand.trim() && job.testCommand.length <= 300 ? job.testCommand : undefined;
+  return { extraWritable: globs.slice(0, 8), ...(command ? { applyThenVerify: command } : {}), applyThenVerifyIn: 'scratch' };
 }
 
 /** The recorded applyThenVerify command for a preexisting-unchanged failure, if one was derived. */
