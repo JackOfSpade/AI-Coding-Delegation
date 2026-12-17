@@ -4,6 +4,7 @@ import { randomUUID } from 'node:crypto';
 import { compactReport, terminalStatuses } from './report.mjs';
 import { REVIEW_PACKET_LIMITS, reviewPacketProblems } from './review-packet.mjs';
 import { auditTestAssertions } from './test-assertion-audit.mjs';
+import { findSourceReaders, sourceReadersLine } from './source-readers.mjs';
 import { escapeRegExp, matchesAny, normalizePath, pathsOverlap } from './glob.mjs';
 import { pidAlive } from './pid.mjs';
 import { parseKeyRef } from './secrets.mjs';
@@ -57,6 +58,7 @@ import { scratchFiles } from './scratch-audit.mjs';
 import {
   baselineUnparseableMessage,
   compactVerifierPreflight,
+  computeMustRunTolerate,
   narrowTestCommand,
   preflightVerifier,
   verifierBlockingMessage,
@@ -944,6 +946,9 @@ const safeVerifyEnvironment = (value) =>
                 ? { snapshotFailures: value.snapshotFailures }
                 : {}),
             }
+          : {}),
+        ...(value.kind === 'preexisting-unchanged' && Number.isSafeInteger(value.failingCount) && value.failingCount > 0
+          ? { failingCount: Math.min(value.failingCount, 1_000_000) }
           : {}),
         ...(value.kind === 'native-module-crash' && /^[A-Za-z0-9_.-]{1,120}$/.test(value.module) ? { module: value.module } : {}),
         ...(value.kind === 'native-module-crash' && /^[A-Za-z0-9_.-]{1,120}$/.test(value.nativeModule)
@@ -2168,6 +2173,15 @@ export class JobManager {
           verifierPreflight.baselineDiffNote = `baseline-diff ${evidence.refuse ? 'will' : 'may'} be inconclusive (unparseable-output) for ${verifierPreflight.customRunner}: no testOutput templates could be inferred; the verdict then rests on exit status`;
         }
       }
+      // Owned system-temp-write blockers on a custom runner with no per-test
+      // filter: offer the tolerance pair, named as the runner's template reports.
+      const refusable = input.requireSandbox === true && input.verifierMode !== 'baseline-diff';
+      if (refusable && verifierPreflight?.customRunner && verifierPreflight.blocking?.length) {
+        const repoTemplates = this.#repoTestOutput({ repoPath });
+        const failureLine = repoTemplates?.failureLine ?? verifierPreflight.testOutputSuggestion?.failureLine;
+        const tolerate = computeMustRunTolerate(verifierPreflight, input.testCommand, failureLine);
+        if (tolerate) verifierPreflight.mustRunTolerate = tolerate;
+      }
       // A write the sandbox is certain to deny ends the job VERIFY_ENV_FAILED
       // only after the worker has spent its budget, so refuse before any job
       // exists. baseline-diff tolerates failures the start snapshot shares, and a
@@ -2271,6 +2285,12 @@ export class JobManager {
         maxRepairRounds: input.maxRepairRounds ?? 2,
         rounds: 0,
         status: 'QUEUED',
+        // Suites that read an owned source as text and that testCommand skips.
+        ...(input.mode !== 'report'
+          ? ((found) => (found ? { sourceReaders: found } : {}))(
+              findSourceReaders({ repoPath, ownedPaths: input.ownedPaths, testCommand: input.testCommand }),
+            )
+          : {}),
         // Snapshot, worktree and input setup above is the round's setup time;
         // the queue clock starts when the record exists.
         roundQueue: this.#roundQueue(setupStartedMs),
@@ -2299,6 +2319,7 @@ export class JobManager {
       const startWarnings = [
         ...(published.briefRedaction ? [briefRedactionWarning(published.briefRedaction)] : []),
         ...(impliedOwnedPaths.length ? [impliedOwnershipWarning(impliedOwnedPaths)] : []),
+        ...(sourceReadersLine(job.sourceReaders) ? [sourceReadersLine(job.sourceReaders)] : []),
       ];
       return startWarnings.length ? { ...published, warnings: startWarnings } : published;
     } catch (error) {
@@ -4165,18 +4186,55 @@ export class JobManager {
         // is read with templates inferred from its own output, so the failures can
         // be named and compared with the snapshot's.
         let inferred;
+        let resultRun;
         if (!repoTestOutput && tempDenied) {
+          // Runner-source templates first: output-derived ones put error text and temp paths into names.
+          const completeRun = (run) =>
+            run.parsed?.format === 'repo-testOutput' &&
+            run.parsed.complete === true &&
+            run.parsed.distinct > 0 &&
+            run.parsed.truncated !== true;
+          let sourceTemplates;
           try {
-            inferred = cleanTestOutputSuggestion(
-              suggestTestOutput(
-                [verify.result?.stdout, verify.result?.stderr].filter((part) => typeof part === 'string' && part).join('\n'),
-              ),
-            );
+            const recorded = job.verifierPreflight?.testOutputSuggestion;
+            sourceTemplates =
+              (recorded ? cleanTestOutputSuggestion(recorded) : undefined) ??
+              (typeof job.verifierPreflight?.customRunner === 'string'
+                ? this.#runnerSourceSuggestion(job.repoPath, job.verifierPreflight.customRunner)
+                : undefined);
           } catch {
-            inferred = undefined;
+            sourceTemplates = undefined;
+          }
+          if (sourceTemplates?.failureLine && sourceTemplates?.summaryLine) {
+            const candidate = this.#parsedRun(
+              verify,
+              createFailureCollector({
+                roots: this.#collectorRoots(executionPath),
+                stopsEarly: commandStopsEarly(job.testCommand),
+              }),
+              { testOutput: sourceTemplates },
+            );
+            if (completeRun(candidate)) {
+              inferred = cleanTestOutputSuggestion(sourceTemplates) ?? {
+                failureLine: sourceTemplates.failureLine,
+                summaryLine: sourceTemplates.summaryLine,
+              };
+              resultRun = candidate;
+            }
+          }
+          if (!inferred) {
+            try {
+              inferred = cleanTestOutputSuggestion(
+                suggestTestOutput(
+                  [verify.result?.stdout, verify.result?.stderr].filter((part) => typeof part === 'string' && part).join('\n'),
+                ),
+              );
+            } catch {
+              inferred = undefined;
+            }
           }
         }
-        const resultRun = this.#parsedRun(verify, collector, { testOutput: repoTestOutput ?? inferred });
+        resultRun ??= this.#parsedRun(verify, collector, { testOutput: repoTestOutput ?? inferred });
         // A builtin-parsed run ignores the templates: nothing was inferred then.
         if (inferred && resultRun.parsed?.format !== 'repo-testOutput') inferred = undefined;
         const parsed = resultRun.parsed;
@@ -4229,6 +4287,7 @@ export class JobManager {
               kind: 'preexisting-unchanged',
               ...(tempDenied ? { cause: 'temp-dir-denied' } : {}),
               failingTests: failing.slice(0, 64),
+              failingCount: failing.length,
               detail: `${failing.length} failing test(s), none changed by this job, fail identically on the untouched start snapshot (${shown.join('; ')}${failing.length > shown.length ? '; …' : ''}); a repair round cannot fix them: check them in the primary checkout${fixedNote}${tempDenied ? '; their failures are temp-dir-denied (hard-coded system temp path)' : ''}${inferred ? '; failure names were inferred from the runner output (no .offload.json testOutput)' : ''}`,
               ...(fixedNote ? { fixed, snapshotFailures } : {}),
               ...(tolerate.length ? { tolerate } : {}),
@@ -5249,6 +5308,20 @@ export class JobManager {
       const applied = this.#appliedTestOutput(job);
       if (applied) {
         plan.testOutput = applied;
+        plan.testOutputSource = 'inferred';
+      }
+    }
+    // Runner-source templates: recorded at start, else read from the job's custom runner now.
+    if (plan?.tolerate && !plan.testOutput) {
+      const recorded = job.verifierPreflight?.testOutputSuggestion;
+      const cleaned = recorded ? cleanTestOutputSuggestion(recorded) : undefined;
+      const source =
+        cleaned ??
+        (typeof job.verifierPreflight?.customRunner === 'string'
+          ? this.#runnerSourceSuggestion(job.repoPath, job.verifierPreflight.customRunner)
+          : undefined);
+      if (source?.failureLine && source?.summaryLine) {
+        plan.testOutput = { failureLine: source.failureLine, summaryLine: source.summaryLine };
         plan.testOutputSource = 'inferred';
       }
     }

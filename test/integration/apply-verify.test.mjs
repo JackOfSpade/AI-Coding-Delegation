@@ -1627,3 +1627,47 @@ test('an inferred environment of another cause or without templates is not used 
       },
     });
 });
+
+test('applyThenVerifyTolerate with no repo testOutput reads runner-source templates (inferred-testOutput) for a job not classified preexisting-unchanged', async () => {
+  const RUNNER_SOURCE = [
+    'let passed = 0;',
+    'let failed = 0;',
+    'for (const file of process.argv.slice(2)) {',
+    '  for (const test of (await import(`../${file}`)).default) {',
+    '    try { await test.run(); passed++; } catch (error) {',
+    '      failed++;',
+    '      console.error(`FAIL ${file} :: ${test.name}:`, error.stack || error.message);',
+    '    }',
+    '  }',
+    '}',
+    'console.log(`\\n[TEST RUNNER] ${passed} passed, ${failed} failed`);',
+    '',
+  ].join('\n');
+  await run({
+    options: {
+      check: () => ({
+        command: CHECK,
+        verdict: 'FAIL',
+        result: {
+          code: 1,
+          stdout: '\n[TEST RUNNER] 4 passed, 1 failed\n',
+          stderr: 'FAIL a.js :: group: case one: Error: EPERM, mkdtemp /tmp/x\n',
+          sandbox: 'macos',
+          durationMs: 10,
+        },
+      }),
+    },
+    run: async (h) => {
+      write(join(h.repo, 'scripts/test-runner.js'), RUNNER_SOURCE);
+      await h.store.update(h.id, { verifierPreflight: { status: 'warning', warnings: [], customRunner: 'scripts/test-runner.js' } });
+      const stored = await h.store.get(h.id);
+      assert.notEqual(stored.verifyEnvironment?.kind, 'preexisting-unchanged');
+      const result = await h.manager.apply(h.id, via(CHECK, { applyThenVerifyTolerate: ['a.js :: group: case one'] }));
+      assert.equal(result.applied, true);
+      assert.equal(result.status, 'DONE_UNVERIFIED');
+      assert.equal(result.applyThenVerify.outcome, 'PASSED');
+      assert.equal(result.applyThenVerify.toleranceFormat, 'inferred-testOutput');
+      assert.deepEqual(result.applyThenVerify.tolerated, ['a.js :: group: case one']);
+    },
+  });
+});

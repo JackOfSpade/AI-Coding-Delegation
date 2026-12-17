@@ -63,6 +63,8 @@ function* patchLines(patch) {
  * expectations often contain no assert/expect call at all. Restrict paths to
  * the authoritative changed-file list; never use patch headers for ownership.
  */
+export const isTestPath = (path) => TEST_PATH.test(path) || CAMEL_TEST_PATH.test(path);
+
 export function auditTestAssertions(patch, files) {
   const paths = new Set(
     (Array.isArray(files) ? files : [])

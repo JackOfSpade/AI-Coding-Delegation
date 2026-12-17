@@ -1729,7 +1729,6 @@ const runnerRequest = (h) => ({
   testCommand: RUNNER_COMMAND,
   verifierMode: 'standard',
 });
-const SUGGESTION_JSON = `"testOutput": {"failureLine": "FAIL {file} :: {name}:", "summaryLine": "[TEST RUNNER] {passed} passed, {failed} failed"}`;
 
 test('start: a blocked custom runner with no repo testOutput names the suggested testOutput on refusal and records it when accepted', async () => {
   const h = await harness({ repo: runnerRepo(), verify: () => unparseable(0) });
@@ -1739,7 +1738,9 @@ test('start: a blocked custom runner with no repo testOutput names the suggested
       (error) => {
         assert.match(error.message, /verifier preflight refused the start/);
         assert.ok(
-          error.message.includes(`add ${SUGGESTION_JSON} (inferred from the runner source; review before use) to .offload.json`),
+          error.message.includes(
+            `failureLine "FAIL {file} :: {name}:", summaryLine "[TEST RUNNER] {passed} passed, {failed} failed" were inferred from the runner source`,
+          ) && error.message.includes('with no .offload.json edit needed'),
           error.message,
         );
         return true;
@@ -2025,6 +2026,32 @@ test('the same failure with only volatile text different still ends DONE_VERIFIE
   try {
     const started = await start(h);
     assert.equal((await h.m.wait(started.jobId, { timeoutSec: TIMEOUT_SEC })).status, 'DONE_VERIFIED');
+  } finally {
+    h.finish();
+  }
+});
+
+test('standard mode: a custom runner /tmp denial takes clean tolerate names from the runner source and offers the full-command apply first', async () => {
+  const denial = "Error: EPERM: operation not permitted, mkdtemp '/tmp/diag-'";
+  const output = `FAIL tests/diag.js :: d: ${denial}\n[TEST RUNNER] 1 passed, 1 failed\n`;
+  const h = await harness({
+    repo: runnerRepo(),
+    verify: () => ({ command: RUNNER_COMMAND, verdict: 'FAIL', result: { code: 1, sandbox: 'macos', stdout: output, stderr: '' } }),
+  });
+  try {
+    git(h.repo, ['add', '.']);
+    git(h.repo, ['commit', '-m', 'runner']);
+    const started = await h.m.start({ ...runnerRequest(h), ownedPaths: ['src/**'], acceptVerifierBlockers: true });
+    const done = await h.m.wait(started.jobId, { timeoutSec: TIMEOUT_SEC });
+    assert.equal(done.status, 'VERIFY_ENV_FAILED');
+    const job = await h.m.store.get(started.jobId);
+    assert.deepEqual(job.verifyEnvironment.testOutputSuggestion, INCIDENT_TEMPLATES);
+    assert.deepEqual(job.verifyEnvironment.tolerate, ['tests/diag.js :: d']);
+    const next = done.report.split('\n').find((line) => line.startsWith('next:'));
+    assert.ok(
+      next.startsWith(`next: offload_apply with applyThenVerify \`${RUNNER_COMMAND}\` and applyThenVerifyTolerate ["tests/diag.js :: d"]`),
+      done.report,
+    );
   } finally {
     h.finish();
   }

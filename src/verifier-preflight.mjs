@@ -1714,6 +1714,7 @@ const exclusion = {
 };
 
 const TEST_CALL = /\b(?:test|it)\s*\(\s*(['"`])((?:\\.|(?!\1)[^\\])*)\1/g;
+const OBJECT_TEST_CASE = /\bname\s*:\s*(['"`])((?:\\.|(?!\1)[^\\])*)\1\s*,\s*(?:async\s+)?(?:run|fn|test)\s*(?::|\()/g;
 const PY_TEST_DEF = /(?:^|\n)([ \t]*)(?:async\s+)?def\s+(test\w*)\s*\(/g;
 
 /** The innermost test case whose body spans a line: the name a per-test filter
@@ -1756,6 +1757,30 @@ function enclosingTestCase(text, file, line) {
       }
     }
     body(match.index, end, match[2], sandboxSkipGuard(text, match.index + match[0].length, end, inCode, codeOnly));
+  }
+  // Suites that export arrays of `{ name: '...', run() {} }` objects for a custom runner.
+  for (const match of text.matchAll(OBJECT_TEST_CASE)) {
+    if (!inCode(match.index)) continue;
+    let open = -1;
+    for (let at = match.index - 1, depth = 0; at >= 0; at--) {
+      if (!inCode(at)) continue;
+      if (text[at] === '}') depth++;
+      else if (text[at] === '{' && depth-- === 0) {
+        open = at;
+        break;
+      }
+    }
+    if (open < 0) continue;
+    let close = text.length;
+    for (let at = open, depth = 0; at < text.length; at++) {
+      if (!inCode(at)) continue;
+      if (text[at] === '{') depth++;
+      else if (text[at] === '}' && !--depth) {
+        close = at;
+        break;
+      }
+    }
+    body(open, close, match[2]);
   }
   return best && { name: best.name, sandboxGuarded: best.sandboxGuarded };
 }
@@ -2304,6 +2329,46 @@ export function computeMustRunFix(blocking, testCommand) {
   return { extraWritable: globs, ...(command ? { applyThenVerify: command } : {}), applyThenVerifyIn: 'scratch' };
 }
 
+const MUST_RUN_TOLERATE_NAMES = 50;
+const MUST_RUN_TOLERATE_NAME_CHARS = 500;
+const MUST_RUN_TOLERATE_COMMAND_CHARS = 1000;
+/**
+ * The applyThenVerify + applyThenVerifyTolerate pair for owned system-temp-write
+ * blockers on a custom runner with no per-test filter, with names as the
+ * testOutput failureLine template reports them. Undefined on any doubt.
+ */
+export function computeMustRunTolerate(value, testCommand, failureLine) {
+  const blocking = Array.isArray(value?.blocking) ? value.blocking : [];
+  if (!blocking.length || !blocking.some((f) => f?.code === 'system-temp-write' && f.mustRun === true)) return undefined;
+  if (!value.customRunner || value.testNameExclusion?.command) return undefined;
+  if (typeof failureLine !== 'string' || !failureLine) return undefined;
+  if (typeof testCommand !== 'string' || !testCommand.trim() || testCommand.length > MUST_RUN_TOLERATE_COMMAND_CHARS) return undefined;
+  const withFile = failureLine.includes('{file}');
+  const names = [];
+  for (const finding of blocking) {
+    if (finding?.mustRun !== true || typeof finding.testName !== 'string' || !finding.testName || finding.testName.includes('${'))
+      return undefined;
+    const files = withFile ? (finding.testFiles?.length ? finding.testFiles : [finding.path]) : [undefined];
+    for (const file of files) {
+      if (withFile && typeof file !== 'string') return undefined;
+      const name = withFile ? `${posix.basename(file)} :: ${finding.testName}` : finding.testName;
+      if (name.length > MUST_RUN_TOLERATE_NAME_CHARS) return undefined;
+      if (!names.includes(name)) names.push(name);
+    }
+  }
+  if (!names.length || names.length > MUST_RUN_TOLERATE_NAMES) return undefined;
+  return { applyThenVerify: testCommand, applyThenVerifyTolerate: names };
+}
+
+function mustRunTolerateLine(value) {
+  const fix = value?.mustRunTolerate;
+  if (!fix || typeof fix.applyThenVerify !== 'string' || !Array.isArray(fix.applyThenVerifyTolerate) || !fix.applyThenVerifyTolerate.length)
+    return undefined;
+  const names = JSON.stringify(fix.applyThenVerifyTolerate);
+  const accepted = value.blockersAccepted ? 'this accepted run will end VERIFY_ENV_FAILED in standard mode' : 'the start was refused';
+  return `verifier fix: ${accepted}; no .offload.json edit is needed. Either (1) start with verifierMode "baseline-diff", so the pre-existing /tmp failures are compared with the start snapshot and the job can end DONE_VERIFIED; or (2) keep standard mode with acceptVerifierBlockers and, after reviewing the diff, call offload_apply with applyThenVerify \`${fix.applyThenVerify}\` and applyThenVerifyTolerate ${names} (ends DONE_UNVERIFIED; only if the diff leaves those tests unchanged)`;
+}
+
 /** The stored mustRunFix, or one derived from the stored blocking list (without a command). */
 export function mustRunFixOf(value) {
   const stored = value?.mustRunFix;
@@ -2329,10 +2394,13 @@ function mustRunAdvice(value, finding) {
   const skip = value?.testNameExclusion;
   if (!finding.testName || !skip || skip.testName !== finding.testName) return head;
   if (skip.command) return `${head}; skip only the failing test "${finding.testName}": \`${skip.command}\``;
+  const toleratedNames = Array.isArray(value?.mustRunTolerate?.applyThenVerifyTolerate)
+    ? JSON.stringify(value.mustRunTolerate.applyThenVerifyTolerate)
+    : `[${JSON.stringify(finding.testName)}] (as the runner prints it, prefixed with the suite file when its failure line has a file)`;
   return `${head}; no per-test filter for this runner: ${
     value?.customRunner && !hasTemplates(value)
-      ? `verifierMode "baseline-diff" cannot parse a custom runner without testOutput templates, so plan to apply with offload_apply + applyThenVerifyTolerate [${JSON.stringify(finding.testName)}] / verifiedBy`
-      : `start with verifierMode "baseline-diff" (the start snapshot shares the failure, so it is tolerated), or plan to apply with offload_apply + applyThenVerifyTolerate [${JSON.stringify(finding.testName)}] / verifiedBy`
+      ? `verifierMode "baseline-diff" cannot parse a custom runner without testOutput templates, so plan to apply with offload_apply + applyThenVerifyTolerate ${toleratedNames} / verifiedBy`
+      : `start with verifierMode "baseline-diff" (the start snapshot shares the failure, so it is tolerated), or plan to apply with offload_apply + applyThenVerifyTolerate ${toleratedNames} / verifiedBy`
   }; acceptVerifierBlockers alone only pays for a run that will end VERIFY_ENV_FAILED`;
 }
 /** One line per blocking finding: file:line, the resolved target and the fix. */
@@ -2494,7 +2562,7 @@ function testOutputSuggestionLine(value) {
   const summaryLine = JSON.stringify(suggestion.summaryLine.slice(0, 200));
   if (suggestion.applied === true)
     return `verifier preflight: ${value.customRunner || 'the custom runner'} prints output Offload cannot parse and .offload.json sets no testOutput; verifierMode "baseline-diff" applied testOutput templates inferred from the runner source to both verifier runs: failureLine ${failureLine}, summaryLine ${summaryLine} (add them as "testOutput" to .offload.json to make them explicit)`;
-  return `verifier preflight: ${value.customRunner || 'the custom runner'} prints output Offload cannot parse and .offload.json sets no testOutput; add "testOutput": {"failureLine": ${failureLine}, "summaryLine": ${summaryLine}} (inferred from the runner source; review before use) to .offload.json before starting so the pre-existing comparison and applyThenVerifyTolerate can name its failures`;
+  return `verifier preflight: ${value.customRunner || 'the custom runner'} prints output Offload cannot parse and .offload.json sets no testOutput; the templates failureLine ${failureLine}, summaryLine ${summaryLine} were inferred from the runner source; verifierMode "baseline-diff" and applyThenVerifyTolerate use them with no .offload.json edit needed (adding them as "testOutput" only makes them explicit)`;
 }
 
 /** The refusal for a baseline-diff start whose comparison would end INCONCLUSIVE (unparseable-output). */
@@ -2516,6 +2584,7 @@ export function verifierBlockingMessage(value) {
     : undefined;
   const body = [
     mustRunFixLine(value),
+    mustRunTolerateLine(value),
     exportOnlyAlone
       ? `verifier preflight refused the start: ${noTest}`
       : unknownCount && unknownCount === blocking.length
@@ -2588,6 +2657,7 @@ export function verifierPreflightLines(value, { lean = false } = {}) {
   };
   return [
     mustRunFixLine(value),
+    mustRunTolerateLine(value),
     `verifier preflight: ${value.scannedFiles ?? 0} file(s) scanned; static advisory${value.limited ? ' (incomplete)' : ''}, not a sandbox test${value.blockersAccepted ? (value.acceptedScope === 'unknown' ? '; unknown-scope blocking findings accepted by the caller' : '; blocking findings accepted by the caller') : ''}`,
     ...verifierBlockingLines(value, { limit }),
     ...verifierAdvisoryLines(value, { limit }),
@@ -2764,6 +2834,7 @@ export function compactVerifierPreflight(value) {
     ...(Number.isInteger(value.mustRunBlockers) && value.mustRunBlockers ? { mustRunBlockers: value.mustRunBlockers } : {}),
     ...(value.testNameExclusion && typeof value.testNameExclusion === 'object' ? { testNameExclusion: value.testNameExclusion } : {}),
     ...(value.mustRunFix && typeof value.mustRunFix === 'object' ? { mustRunFix: value.mustRunFix } : {}),
+    ...(value.mustRunTolerate && typeof value.mustRunTolerate === 'object' ? { mustRunTolerate: value.mustRunTolerate } : {}),
     ...(findings.length > COMPACT_FINDINGS || list('resolvedFiles').length
       ? { more: 'detail "full" (offload_job or offload_wait) lists every file and finding' }
       : {}),

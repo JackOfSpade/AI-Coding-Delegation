@@ -172,6 +172,25 @@ function parseTemplate(template) {
   return tokens.length && tokens[0].literal ? tokens : null;
 }
 
+const ERROR_HEADER = /^\s+([A-Za-z_$][\w$]*)(?: \[[^\]\s]*\])?:/;
+
+/**
+ * Where a `{name}:` capture ends: the first ':' followed by an error header
+ * (`Error:`, `TypeError:`, `AssertionError [CODE]:`), else a ':' ending the
+ * line, else the first ':' (a test name may itself contain colons).
+ */
+function nameColonAt(line, pos) {
+  const first = line.indexOf(':', pos);
+  if (first === -1) return -1;
+  for (let at = first; at !== -1; at = line.indexOf(':', at + 1)) {
+    const match = ERROR_HEADER.exec(line.slice(at + 1, at + 1 + 200));
+    if (match && /(Error|Exception)$/.test(match[1])) return at;
+  }
+  const end = line.trimEnd().length - 1;
+  if (end >= pos && line[end] === ':') return end;
+  return first;
+}
+
 /** Match one line against parsed tokens; shortest capture, linear in the line. */
 function matchTemplateLine(line, tokens) {
   if (!line.startsWith(tokens[0].literal)) return null;
@@ -182,7 +201,8 @@ function matchTemplateLine(line, tokens) {
     const next = tokens[i + 1];
     let value;
     if (next) {
-      const at = line.indexOf(next.literal, pos);
+      const at =
+        key === 'name' && next.literal === ':' && i + 2 >= tokens.length ? nameColonAt(line, pos) : line.indexOf(next.literal, pos);
       if (at === -1) return null;
       value = line.slice(pos, at);
       pos = at + next.literal.length;

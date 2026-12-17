@@ -1874,7 +1874,7 @@ test('a session failure with a cause and no files prints an interpreter-startup 
 
 const SUGGESTION = { failureLine: 'FAIL {file} :: {name}:', summaryLine: '[TEST RUNNER] {passed} passed, {failed} failed' };
 const SUGGESTION_LINE =
-  'verifier preflight: scripts/test-runner.js prints output Offload cannot parse and .offload.json sets no testOutput; add "testOutput": {"failureLine": "FAIL {file} :: {name}:", "summaryLine": "[TEST RUNNER] {passed} passed, {failed} failed"} (inferred from the runner source; review before use) to .offload.json before starting so the pre-existing comparison and applyThenVerifyTolerate can name its failures';
+  'verifier preflight: scripts/test-runner.js prints output Offload cannot parse and .offload.json sets no testOutput; the templates failureLine "FAIL {file} :: {name}:", summaryLine "[TEST RUNNER] {passed} passed, {failed} failed" were inferred from the runner source; verifierMode "baseline-diff" and applyThenVerifyTolerate use them with no .offload.json edit needed (adding them as "testOutput" only makes them explicit)';
 
 test('the start-time testOutput suggestion is named by the refusal, the report lines and the compact preflight', (t) => {
   const { root } = runnerFixture(t, { extra: 'console.log(`FAIL ${file} :: ${name}:`);\n' });

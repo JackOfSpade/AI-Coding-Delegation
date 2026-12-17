@@ -1,6 +1,7 @@
 import { budgetWarningLine } from './budget-outlook.mjs';
 import { outputCapLine } from './output-cap.mjs';
 import { scratchFilesLine } from './scratch-audit.mjs';
+import { sourceReadersLine } from './source-readers.mjs';
 import { continuationBlocker, promptCacheSummary, queuedRecoveryResumable } from './continuation.mjs';
 import { mustRunFixOf, verifierPreflightLines } from './verifier-preflight.mjs';
 import { redactText, stripTerminalControls } from './redact.mjs';
@@ -154,6 +155,12 @@ function nextActionLines(job, { reportMode, violations, files, continuationReaso
   else if (verifiedNoFinish || budgetVerified) nextActions.unshift('offload_apply with applyThenVerify (recommended after diff review)');
   else if (!reportMode && !violations.length && mutationSettled && appliable && files.length)
     nextActions.push('apply (after your own check)');
+  // A complete tolerate list keeps the whole suite: tolerating the named failures beats dropping it.
+  const tolerated = completeTolerate(job, environmentFailure);
+  if (tolerated && !reportMode && !violations.length && mutationSettled && appliable && files.length)
+    nextActions.unshift(
+      `offload_apply with applyThenVerify \`${scalar(job.testCommand)}\` and applyThenVerifyTolerate [${tolerated.map((name) => JSON.stringify(scalar(name))).join(', ')}]`,
+    );
   return { nextActions, verifiedNoFinish, budgetVerified };
 }
 
@@ -170,6 +177,19 @@ function scratchFix(job, environmentFailure) {
   const command =
     typeof job.testCommand === 'string' && job.testCommand.trim() && job.testCommand.length <= 300 ? job.testCommand : undefined;
   return { extraWritable: globs.slice(0, 8), ...(command ? { applyThenVerify: command } : {}), applyThenVerifyIn: 'scratch' };
+}
+
+/** The tolerate names of a temp-dir-denied preexisting-unchanged job when they cover every failing test, else undefined. */
+function completeTolerate(job, environmentFailure) {
+  if (job.status !== 'VERIFY_ENV_FAILED' || environmentFailure?.kind !== 'preexisting-unchanged') return undefined;
+  // Only sandbox denials are offered for tolerance; a real pre-existing assertion failure is not.
+  if (environmentFailure.cause !== 'temp-dir-denied') return undefined;
+  // A clipped command would be a different command.
+  if (typeof job.testCommand !== 'string' || !job.testCommand.trim() || job.testCommand.length > 1000) return undefined;
+  const names = Array.isArray(environmentFailure.tolerate) ? environmentFailure.tolerate : [];
+  if (!names.length || names.some((name) => typeof name !== 'string' || !name || name.length >= 200)) return undefined;
+  const count = environmentFailure.failingCount;
+  return Number.isSafeInteger(count) && count === names.length && names.length <= 20 ? names : undefined;
 }
 
 /** The recorded applyThenVerify command for a preexisting-unchanged failure, if one was derived. */
@@ -554,6 +574,11 @@ export function compactReport(job, { detail = 'full', stall, spend } = {}) {
     isolation,
     discarded,
     !reportMode && terminal.has(job.status) && scratchFilesLine(job, scalar),
+    !reportMode &&
+      sourceReadersLine(job.sourceReaders, {
+        ...(terminal.has(job.status) && Array.isArray(job.files) ? { changed: job.files.map((file) => file?.path) } : {}),
+        render: scalar,
+      }),
     !reportMode &&
       applyBlocker(job) &&
       `apply: BLOCKED: ${scalar(applyBlocker(job))}. offload_apply will refuse this job, so review the diff and start a fresh job, or integrate it yourself knowing offload_revert cannot undo that.`,
