@@ -2088,7 +2088,7 @@ test('a configured server verifier gives one post-write completion checkpoint in
   assert.equal(result.status, 'DONE');
   assert.equal(
     requests[1].messages.at(-1).content,
-    'Completion checkpoint: 3 model turns remain. A focused server verifier will run after finish. Do not continue exploring or rerun the verifier. If the required in-scope changes are complete, call finish now as the sole tool call. Use another tool only for an essential remaining edit or diagnosis.',
+    'Completion checkpoint: 3 model turns remain. A focused server verifier will run after finish, so do not rerun it yourself. This is not a signal to stop: a passing verifier does not cover work you have not written, so complete every required in-scope change and acceptance criterion first. Call finish as the sole tool call only once they are done.',
   );
   assert.ok(
     requests[1].tools.some((tool) => tool.function.name === 'finish'),
@@ -6233,6 +6233,38 @@ test('a declined not_done finish is returned as DONE when the next turn ends wit
   assert.deepEqual(result.finish.reviewPacket.requirements, [{ criterion: 1, status: 'not_done', evidence: 'x' }]);
   assert.equal(result.finish.reviewPacketCheck.status, 'passed');
   assert.deepEqual(result.finish.testsRun, []);
+});
+
+const writeRun = (script) => reportScriptRun(script, { ...passingCheck, reportMode: false, toolDefinitions: availableToolDefinitions() });
+const providerDown = () => new ProviderError('Chat request failed', { kind: 'http', status: 503, attempts: 1 });
+
+test('a write job not_done finish with plenty of turns and USD left is declined once', async () => {
+  const { result, requests, progress } = await writeRun([
+    { calls: [packetFinish('first', 'done', 'not_done')] },
+    { calls: [packetFinish('second', 'done', 'not_done')] },
+  ]);
+  assert.equal(result.status, 'DONE');
+  assert.equal(requests.length, 2);
+  assert.equal(result.finish.summary, 'second');
+  assert.equal(progress.filter((action) => action === 'not_done_nudge').length, 1);
+  const reminder = requests[1].messages.at(-1).content;
+  assert.match(reminder, /requirement\(s\) 2 as not_done/);
+  assert.match(reminder, /turn 1 of 40 used/);
+  assert.match(reminder, /Do the missing work now, then call finish again/);
+});
+
+test('a declined write finish is kept only while the worker has changed nothing since', async () => {
+  const untouched = await writeRun([{ calls: [packetFinish('kept', 'not_done')] }, { throws: providerDown() }]);
+  assert.equal(untouched.result.status, 'DONE');
+  assert.equal(untouched.result.finish.summary, 'kept');
+  assert.match(untouched.result.finish.concerns.at(-1), /this is the finish delivered before it/);
+  const edited = await writeRun([
+    { calls: [packetFinish('stale', 'not_done')] },
+    { calls: [call('write_file', '{"path":"a","content":"x"}', 'w1')] },
+    { throws: providerDown() },
+  ]);
+  assert.equal(edited.result.status, 'FAILED');
+  assert.equal(edited.result.finish, undefined);
 });
 
 test('a report read request may not spend the output the finish request needs', async () => {

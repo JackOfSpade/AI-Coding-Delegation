@@ -2078,6 +2078,23 @@ test('a pycache-denied environment failure explains the bytecode write and spend
   assert.match(line, /no repair round was spent/);
 });
 
+test('a verified job whose review packet has not_done criteria is flagged as incomplete', () => {
+  const requirements = [
+    { criterion: 1, status: 'done', evidence: 'x' },
+    { criterion: 2, status: 'not_done', evidence: 'x' },
+    { criterion: 3, status: 'partial', evidence: 'x' },
+    { criterion: 4, status: 'not_done', evidence: 'x' },
+  ];
+  const job = { id: 'oj-gap', status: 'DONE_VERIFIED', reviewPacket: true, reviewPacketEvidence: { requirements } };
+  for (const detail of ['compact', 'full'])
+    assert.match(
+      compactReport(job, { detail }),
+      /^INCOMPLETE: the worker's review packet marks 2 of 4 requirement\(s\) not_done \(criterion 2, 4\)\. DONE_VERIFIED does not mean/m,
+    );
+  const complete = { ...job, reviewPacketEvidence: { requirements: [requirements[0], requirements[2]] } };
+  assert.doesNotMatch(compactReport(complete), /INCOMPLETE:/);
+});
+
 test('a passed review packet with drifted quotes says how many were cited off', () => {
   const check = {
     status: 'passed',
