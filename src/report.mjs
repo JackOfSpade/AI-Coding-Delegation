@@ -2,7 +2,7 @@ import { budgetWarningLine } from './budget-outlook.mjs';
 import { outputCapLine } from './output-cap.mjs';
 import { scratchFilesLine } from './scratch-audit.mjs';
 import { continuationBlocker, promptCacheSummary, queuedRecoveryResumable } from './continuation.mjs';
-import { verifierPreflightLines } from './verifier-preflight.mjs';
+import { mustRunFixOf, verifierPreflightLines } from './verifier-preflight.mjs';
 import { redactText, stripTerminalControls } from './redact.mjs';
 import { TURN_SOURCES } from './budget-sizing.mjs';
 import { PLUGIN_MANIFESTS, PLUGIN_VERSION_SCRIPT, repairSkippedLine } from './repair-scope.mjs';
@@ -143,12 +143,24 @@ function nextActionLines(job, { reportMode, violations, files, continuationReaso
     !job.verify.result.cancelled &&
     !isVerifierEnvironmentKind(environmentFailure?.kind);
   const narrowed = narrowedCommand(environmentFailure);
+  const fix = scratchFix(job, environmentFailure);
+  const canApply = !reportMode && !violations.length && mutationSettled && appliable && files.length;
+  if (canApply && fix)
+    nextActions.unshift(
+      `offload_apply with ${fix.applyThenVerify ? `applyThenVerify \`${scalar(fix.applyThenVerify)}\`` : 'applyThenVerify <your check>'} and applyThenVerifyIn "scratch"`,
+    );
   if (!reportMode && narrowed && !violations.length && mutationSettled && appliable && files.length)
     nextActions.unshift(`offload_apply with applyThenVerify \`${scalar(narrowed)}\``);
   else if (verifiedNoFinish || budgetVerified) nextActions.unshift('offload_apply with applyThenVerify (recommended after diff review)');
   else if (!reportMode && !violations.length && mutationSettled && appliable && files.length)
     nextActions.push('apply (after your own check)');
   return { nextActions, verifiedNoFinish, budgetVerified };
+}
+
+/** The mustRunFix of a job whose VERIFY_ENV_FAILED came from a permission denial. */
+function scratchFix(job, environmentFailure) {
+  if (job.status !== 'VERIFY_ENV_FAILED' || environmentFailure?.kind !== 'permission-denied') return undefined;
+  return mustRunFixOf(job.verifierPreflight);
 }
 
 /** The recorded applyThenVerify command for a preexisting-unchanged failure, if one was derived. */
@@ -420,7 +432,13 @@ export function compactReport(job, { detail = 'full', stall, spend } = {}) {
   const environmentFailure =
     job.verifyEnvironment?.kind === 'permission-denied' ? (tsxIpcEnvironment(job.verify) ?? job.verifyEnvironment) : job.verifyEnvironment;
   const primaryChecked = job.applied === true && (job.applyVerify?.outcome === 'PASSED' || !!job.appliedUnverified?.verifiedBy);
-  const environment = environmentLine(job, environmentFailure, { reportMode, primaryChecked, applyRunning });
+  const fix = scratchFix(job, environmentFailure);
+  const baseEnvironment = environmentLine(job, environmentFailure, { reportMode, primaryChecked, applyRunning });
+  const environment =
+    baseEnvironment +
+    (!reportMode && fix && baseEnvironment
+      ? ` A re-run needs extraWritable ${JSON.stringify(fix.extraWritable.map((glob) => scalar(glob)))} (the suite creates temp files outside the verifier's writable scope).`
+      : '');
   const appliedUnverified =
     job.appliedUnverified && typeof job.appliedUnverified === 'object'
       ? `applied WITHOUT server verification (was ${scalar(job.appliedUnverified.previousStatus || 'unknown')}${originalFailure(job.appliedUnverified.failure)}); primary's own check: ${scalar(job.appliedUnverified.verifiedBy || (job.appliedUnverified.applyThenVerify ? 'applyThenVerify (below)' : 'not recorded')).slice(0, 400)}${

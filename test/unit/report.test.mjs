@@ -2304,3 +2304,49 @@ test('a changed failure prints still failing, different error with was/now lines
   ]);
   assert.equal(lines.filter((line) => line.startsWith('scope: ok')).length <= 1, true);
 });
+
+test('a permission-denied VERIFY_ENV_FAILED with mustRunFix offers the scratch apply first and names the glob', () => {
+  const job = (verifierPreflight, extra = {}) => ({
+    id: 'oj-fix',
+    status: 'VERIFY_ENV_FAILED',
+    workspacePath: '/w',
+    files: [{ path: 'src/a.js', status: 'M' }],
+    verifyEnvironment: { kind: 'permission-denied', detail: 'permission denied outside the job write scope' },
+    ...(verifierPreflight ? { verifierPreflight } : {}),
+    ...extra,
+  });
+  const fix = { extraWritable: ['.coord-x-**'], applyThenVerify: 'node --test test/cwd.test.mjs', applyThenVerifyIn: 'scratch' };
+  const preflight = { status: 'blocking', warnings: [], mustRunFix: fix };
+  const report = compactReport(job(preflight));
+  const next = report.split('\n').find((line) => line.startsWith('next:'));
+  assert.ok(next.startsWith('next: offload_apply with applyThenVerify `node --test test/cwd.test.mjs` and applyThenVerifyIn "scratch"'));
+  assert.match(report, /verifier environment: .*A re-run needs extraWritable \[".coord-x-\*\*"\]/);
+  // Only the stored blocking list: the glob is derived, the command is not known.
+  const derived = compactReport(
+    job({
+      status: 'blocking',
+      warnings: [],
+      blocking: [{ code: 'temp-outside-scope', path: 'test/cwd.test.mjs', mustRun: true, extraWritable: '.coord-x-**' }],
+    }),
+  );
+  assert.ok(
+    derived
+      .split('\n')
+      .find((line) => line.startsWith('next:'))
+      .startsWith('next: offload_apply with applyThenVerify <your check> and applyThenVerifyIn "scratch"'),
+  );
+  // No mustRunFix: unchanged.
+  const plain = compactReport(job(undefined));
+  assert.equal(plain.includes('applyThenVerifyIn'), false);
+  assert.equal(plain.includes('A re-run needs extraWritable'), false);
+  // A different failure kind is untouched.
+  const other = compactReport(job(preflight, { verifyEnvironment: { kind: 'loopback-denied', detail: 'bind denied' } }));
+  assert.equal(
+    other
+      .split('\n')
+      .find((line) => line.startsWith('next:'))
+      .includes('applyThenVerifyIn'),
+    false,
+  );
+  assert.equal(other.includes('A re-run needs extraWritable'), false);
+});

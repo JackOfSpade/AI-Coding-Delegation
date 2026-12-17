@@ -165,6 +165,7 @@ test('MCP lists exact tools, initializes, pings and dispatches', async () => {
     inferredTestOutputTolerance: true,
     unknownScopeBlockers: true,
     envSelectedSuites: true,
+    mustRunFix: true,
   });
   assert.ok(
     values.some((value) => value.id === null && value.result?.tools),

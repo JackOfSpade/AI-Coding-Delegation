@@ -1575,6 +1575,7 @@ function scanVerifier({ repoPath, testCommand, denyRead = [], writeScope, ownedP
     const suites = [...new Set([...missing, ...[...files].filter(([file]) => !resolvedFiles.has(file)).map(([file]) => file)])];
     return suites.length ? [{ runner, variable, suites: suites.slice(0, MAX_FINDINGS) }] : [];
   });
+  const mustRunFix = computeMustRunFix(blocking, testCommand);
   const result = {
     status: blocking.length
       ? 'blocking'
@@ -1593,6 +1594,7 @@ function scanVerifier({ repoPath, testCommand, denyRead = [], writeScope, ownedP
     ...(scopeUnavailable.length ? { scopeUnavailable: scopeUnavailable.slice(0, MAX_FINDINGS) } : {}),
     ...(missingArguments.length ? { missingArguments: missingArguments.slice(0, MAX_FINDINGS) } : {}),
     ...(mustRunBlockers ? { mustRunBlockers } : {}),
+    ...(mustRunFix ? { mustRunFix } : {}),
     ...(testNameExclusion ? { testNameExclusion } : {}),
     ...(customRunner ? { customRunner } : {}),
     ...(runnerScripts.size ? { runnerScripts: [...runnerScripts].sort() } : {}),
@@ -2273,6 +2275,40 @@ const BLOCKING_ADVICE = {
   'export-only-suite':
     "run the suite through the project's test runner instead of executing the file, or pass acceptVerifierBlockers: true to start anyway",
 };
+/** The fix for owned temp-outside-scope blockers with a literal glob: declare it, or apply-then-verify in scratch. */
+export function computeMustRunFix(blocking, testCommand) {
+  const globs = [
+    ...new Set(
+      (Array.isArray(blocking) ? blocking : [])
+        .filter((f) => f?.code === 'temp-outside-scope' && f.mustRun === true && typeof f.extraWritable === 'string' && f.extraWritable)
+        .map((f) => f.extraWritable),
+    ),
+  ]
+    .sort()
+    .slice(0, 8);
+  if (!globs.length) return undefined;
+  const command = typeof testCommand === 'string' && testCommand.trim() && testCommand.length <= 300 ? testCommand : undefined;
+  return { extraWritable: globs, ...(command ? { applyThenVerify: command } : {}), applyThenVerifyIn: 'scratch' };
+}
+
+/** The stored mustRunFix, or one derived from the stored blocking list (without a command). */
+export function mustRunFixOf(value) {
+  const stored = value?.mustRunFix;
+  if (stored && Array.isArray(stored.extraWritable) && stored.extraWritable.length) return stored;
+  return computeMustRunFix(value?.blocking);
+}
+
+function mustRunFixLine(value) {
+  const fix = mustRunFixOf(value);
+  if (!fix) return undefined;
+  const globs = JSON.stringify(fix.extraWritable);
+  const apply = fix.applyThenVerify ? `applyThenVerify \`${fix.applyThenVerify}\`` : 'applyThenVerify <your check>';
+  const lead = value.blockersAccepted
+    ? `verifier fix: this accepted run will end VERIFY_ENV_FAILED unless extraWritable ${globs} is declared (writable to the worker and verifier, never integrated; it must stay disjoint from ownedPaths and other jobs' scopes)`
+    : `verifier fix: re-start with extraWritable ${globs} (writable to the worker and verifier, never integrated; it must stay disjoint from ownedPaths and other jobs' scopes)`;
+  return `${lead}, or keep the suite running and, after reviewing the diff, call offload_apply with ${apply} and applyThenVerifyIn "scratch"`;
+}
+
 /** Why a blocker inside the job's own suite cannot be dropped from testCommand,
  * and the command that skips only the test it fails in. */
 function mustRunAdvice(value, finding) {
@@ -2466,6 +2502,7 @@ export function verifierBlockingMessage(value) {
       : 'Fix or narrow the certain blockers listed first; after that acceptUnknownScopeBlockers: true covers the unknown-scope ones (acceptVerifierBlockers: true accepts both, and is the only flag that accepts the certain ones).'
     : undefined;
   const body = [
+    mustRunFixLine(value),
     exportOnlyAlone
       ? `verifier preflight refused the start: ${noTest}`
       : unknownCount && unknownCount === blocking.length
@@ -2537,6 +2574,7 @@ export function verifierPreflightLines(value, { lean = false } = {}) {
       "vite build bundles the config into node_modules/.vite-temp by default, and the job's node_modules is linked read-only, so the verifier fails with EPERM (VERIFY_ENV_FAILED); add --configLoader runner (Vite 6.1+) to the vite build command or package script",
   };
   return [
+    mustRunFixLine(value),
     `verifier preflight: ${value.scannedFiles ?? 0} file(s) scanned; static advisory${value.limited ? ' (incomplete)' : ''}, not a sandbox test${value.blockersAccepted ? (value.acceptedScope === 'unknown' ? '; unknown-scope blocking findings accepted by the caller' : '; blocking findings accepted by the caller') : ''}`,
     ...verifierBlockingLines(value, { limit }),
     ...verifierAdvisoryLines(value, { limit }),
@@ -2712,6 +2750,7 @@ export function compactVerifierPreflight(value) {
     ...(value.acceptedScope === 'unknown' ? { acceptedScope: 'unknown' } : {}),
     ...(Number.isInteger(value.mustRunBlockers) && value.mustRunBlockers ? { mustRunBlockers: value.mustRunBlockers } : {}),
     ...(value.testNameExclusion && typeof value.testNameExclusion === 'object' ? { testNameExclusion: value.testNameExclusion } : {}),
+    ...(value.mustRunFix && typeof value.mustRunFix === 'object' ? { mustRunFix: value.mustRunFix } : {}),
     ...(findings.length > COMPACT_FINDINGS || list('resolvedFiles').length
       ? { more: 'detail "full" (offload_job or offload_wait) lists every file and finding' }
       : {}),

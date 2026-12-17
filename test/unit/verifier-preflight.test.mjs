@@ -2078,3 +2078,52 @@ test('a blocker in the runner script never advises dropping it from testCommand'
   assert.match(message, /keep the runner script in testCommand, or no test runs/);
   assert.doesNotMatch(message, /drop the files from testCommand/);
 });
+
+const cwdSuite =
+  "import { mkdtempSync } from 'node:fs';\nimport { join } from 'node:path';\ntest('makes a scratch dir', () => {\n  mkdtempSync(join(process.cwd(), '.coord-x-'));\n});\n";
+
+test('mustRunFix names the exact glob and the scratch apply, ahead of the skip advice', (t) => {
+  const { root, write } = fixture(t);
+  write('test/cwd.test.mjs', cwdSuite);
+  const command = 'node --test test/cwd.test.mjs';
+  const result = preflightVerifier({ repoPath: root, testCommand: command, writeScope: [], ownedPaths: ['test/**'] });
+  assert.equal(result.blocking[0].code, 'temp-outside-scope');
+  assert.equal(result.blocking[0].mustRun, true);
+  assert.deepEqual(result.mustRunFix, { extraWritable: ['.coord-x-**'], applyThenVerify: command, applyThenVerifyIn: 'scratch' });
+  const message = verifierBlockingMessage(result);
+  assert.ok(message.startsWith('verifier fix: re-start with extraWritable [".coord-x-**"]'));
+  assert.ok(message.includes(`applyThenVerify \`${command}\` and applyThenVerifyIn "scratch"`));
+  assert.ok(message.indexOf('verifier fix:') < message.indexOf('skip only'));
+  assert.ok(message.length <= 3_000);
+  const lines = verifierPreflightLines(result);
+  assert.ok(lines[0].startsWith('verifier fix: re-start with extraWritable [".coord-x-**"]'));
+  const accepted = verifierPreflightLines({ ...result, blockersAccepted: true });
+  assert.match(
+    accepted[0],
+    /^verifier fix: this accepted run will end VERIFY_ENV_FAILED unless extraWritable \[".coord-x-\*\*"\] is declared/,
+  );
+  assert.deepEqual(compactVerifierPreflight(result).mustRunFix, result.mustRunFix);
+});
+
+test('mustRunFix omits the command when testCommand is longer than 300 characters', (t) => {
+  const { root, write } = fixture(t);
+  write('test/cwd.test.mjs', cwdSuite);
+  const command = `node --test test/cwd.test.mjs ${'x'.repeat(300)}`;
+  const result = preflightVerifier({ repoPath: root, testCommand: command, writeScope: [], ownedPaths: ['test/**'] });
+  assert.deepEqual(result.mustRunFix, { extraWritable: ['.coord-x-**'], applyThenVerifyIn: 'scratch' });
+  assert.ok(verifierBlockingMessage(result).includes('applyThenVerify <your check> and applyThenVerifyIn "scratch"'));
+});
+
+test('mustRunFix is absent for a non-owned blocker and for a system-temp-write blocker', (t) => {
+  const first = fixture(t);
+  first.write('test/cwd.test.mjs', cwdSuite);
+  const notOwned = preflightVerifier({ repoPath: first.root, testCommand: 'node --test test/cwd.test.mjs', writeScope: [] });
+  assert.equal(notOwned.status, 'blocking');
+  assert.equal(notOwned.mustRunFix, undefined);
+  assert.equal(verifierBlockingMessage(notOwned).includes('verifier fix:'), false);
+  assert.equal(compactVerifierPreflight(notOwned).mustRunFix, undefined);
+  const owned = ownedTemp(t, 'node --test test/temp.test.mjs');
+  assert.equal(owned.mustRunBlockers, 1);
+  assert.equal(owned.mustRunFix, undefined);
+  assert.equal(verifierBlockingMessage(owned).includes('verifier fix:'), false);
+});

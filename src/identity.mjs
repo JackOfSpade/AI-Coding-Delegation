@@ -98,6 +98,7 @@ export const RUNTIME_CAPABILITIES = Object.freeze({
   inferredTestOutputTolerance: true,
   unknownScopeBlockers: true,
   envSelectedSuites: true,
+  mustRunFix: true,
 });
 
 const moduleDirectory = dirname(fileURLToPath(import.meta.url));
