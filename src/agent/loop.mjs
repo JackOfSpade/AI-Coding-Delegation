@@ -110,6 +110,10 @@ const REPORT_NOT_DONE_NUDGE = ({ criteria, turn, maxTurns, remainingUsd, maxUsd 
   `Your review packet marks requirement(s) ${criteria.join(', ')} as not_done, but plenty of budget is left: turn ${turn} of ${maxTurns} used${
     maxUsd === Infinity ? '' : `, ${usd2(remainingUsd)} of ${usd2(maxUsd)} remaining`
   }. If the missing work can be done with more reading, do it and call finish again. If it really cannot, call finish again alone and say why in concerns. This reminder is not repeated.`;
+const WRITE_NOT_DONE_NUDGE = ({ criteria, turn, maxTurns, remainingUsd, maxUsd }) =>
+  `Your review packet marks requirement(s) ${criteria.join(', ')} as not_done, but plenty of budget is left: turn ${turn} of ${maxTurns} used${
+    maxUsd === Infinity ? '' : `, ${usd2(remainingUsd)} of ${usd2(maxUsd)} remaining`
+  }. Your edits are retained. Do the missing work now, then call finish again. If it really cannot be done, call finish again alone and say why in concerns. This reminder is not repeated.`;
 const REPORT_UNREAD_PATHS_NUDGE = (paths) =>
   `Before finishing, read these declared relevantPaths files (or explain in finish.concerns why each cannot be read): ${paths.join(', ')}. Use read_file with lineNumbers:true for exact citation lines. Then call finish.`;
 // The one retry a report finalization gets when the output cap cut its finish.
@@ -299,7 +303,7 @@ export const turnCapNotice = (turnsLeft) =>
   `Turn notice: ${turnsLeft} model turn${turnsLeft === 1 ? '' : 's'} remain in this job's turn cap. Your edits are retained. Write any tests the task still requires now, skip optional polish, and call finish as the only tool call as soon as only verification remains; name any check you could not run in finish.concerns.`;
 const verifierCompletionCheckpoint = (remainingTurns) => {
   const prefix = `Completion checkpoint: ${remainingTurns} model turn${remainingTurns === 1 ? '' : 's'} remain.`;
-  return `${prefix} A focused server verifier will run after finish. Do not continue exploring or rerun the verifier. If the required in-scope changes are complete, call finish now as the sole tool call. Use another tool only for an essential remaining edit or diagnosis.`;
+  return `${prefix} A focused server verifier will run after finish, so do not rerun it yourself. This is not a signal to stop: a passing verifier does not cover work you have not written, so complete every required in-scope change and acceptance criterion first. Call finish as the sole tool call only once they are done.`;
 };
 const validMetadata = (value, max = 256) => validToolIdentifier(value, max);
 const validProviderCall = (call) =>
@@ -807,8 +811,9 @@ export class AgentLoop {
     let totalUsage = this.meter.usage;
     // Provider-counted input of the latest request, for the report finalization bound.
     let reportObs;
-    let reportNotDoneNudgeUsed = false;
-    // A report finish declined by the not_done reminder, kept in case the run ends without another.
+    let notDoneNudgeUsed = false;
+    // A finish declined by the not_done reminder, kept in case the run ends without another.
+    // A write job drops it once the worker changes anything, since it no longer describes the diff.
     let declinedFinish;
     // Output a read request may use and still leave the finish request affordable.
     let reportReadMaxTokens;
@@ -891,7 +896,7 @@ export class AgentLoop {
           ...declinedFinish,
           concerns: [
             ...declinedFinish.concerns.slice(0, SALVAGE_CONCERN_LIMIT),
-            `The run ended (${rawStatus}) after the not_done reminder; this is the report delivered before it.`,
+            `The run ended (${rawStatus}) after the not_done reminder; this is the ${this.reportMode ? 'report' : 'finish'} delivered before it.`,
           ],
         };
         return { status: 'DONE', turn, usage: totalUsage, costUsd: this.meter.usd, ...rest, finish, ...modelMeta() };
@@ -1957,9 +1962,8 @@ export class AgentLoop {
           continue;
         }
         if (
-          this.reportMode &&
           finishIndex !== -1 &&
-          !reportNotDoneNudgeUsed &&
+          !notDoneNudgeUsed &&
           !budgetFinishRecovery &&
           !reportFinalizationUsed &&
           !malformedPacketDropped &&
@@ -1971,7 +1975,7 @@ export class AgentLoop {
             .filter((entry) => entry?.status === 'not_done')
             .map((entry) => entry.criterion);
           if (criteria.length && !(turn + 1 >= reportLastReadTurn) && !reportUsdFinalize()) {
-            reportNotDoneNudgeUsed = true;
+            notDoneNudgeUsed = true;
             const args = parsed[finishIndex];
             declinedFinish = {
               summary: args.summary,
@@ -1991,7 +1995,7 @@ export class AgentLoop {
                 role: 'tool',
                 tool_call_id: calls[finishIndex].id,
                 name: 'finish',
-                content: REPORT_NOT_DONE_NUDGE({
+                content: (this.reportMode ? REPORT_NOT_DONE_NUDGE : WRITE_NOT_DONE_NUDGE)({
                   criteria,
                   turn,
                   maxTurns: this.maxTurns,
@@ -2002,7 +2006,12 @@ export class AgentLoop {
             ]);
             await this.context.flush();
             await settleCappedImplementationRecovery();
-            await this.progress?.({ turn, usage: totalUsage, costUsd: this.meter.usd, action: 'report_not_done_nudge' });
+            await this.progress?.({
+              turn,
+              usage: totalUsage,
+              costUsd: this.meter.usd,
+              action: this.reportMode ? 'report_not_done_nudge' : 'not_done_nudge',
+            });
             continue;
           }
         }
@@ -2104,6 +2113,7 @@ export class AgentLoop {
             !(typeof values[index] === 'string' && values[index].startsWith('TOOL_ERROR:')),
         );
         directWriteSucceeded ||= successfulDirectWrite;
+        if (!this.reportMode && (successfulDirectWrite || calls.some((call) => call.name === 'run_command'))) declinedFinish = undefined;
         if (this.maxUsd !== Infinity && !this.reportMode && turnRequiredUsd !== undefined) {
           // A credit fallback changes the prices, so history from before it predicts nothing.
           if (this.provider.stage !== turnRouteStage) budgetTurns.length = 0;

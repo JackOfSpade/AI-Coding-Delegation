@@ -553,6 +553,7 @@ export function compactReport(job, { detail = 'full', stall, spend } = {}) {
   });
   const raw = [
     line1,
+    !reportMode && terminal.has(job.status) && notDoneLine(job),
     verifiedNoFinish &&
       'retained diff: configured verifier PASSED (exit 0); worker omitted finish. Review the diff; apply recommended with offload_apply + applyThenVerify. Completion of every requested edit still needs review.',
     budgetVerified &&
@@ -680,6 +681,16 @@ function reportSalvagedLine(job) {
   return '';
 }
 const reportModeOf = (job) => job?.mode === 'report';
+/** A verifier PASS says nothing about work the worker itself reports as never done. */
+function notDoneLine(job) {
+  const requirements = job.reviewPacket === true ? job.reviewPacketEvidence?.requirements : undefined;
+  if (!Array.isArray(requirements)) return '';
+  const criteria = requirements
+    .filter((entry) => entry?.status === 'not_done' && Number.isSafeInteger(entry.criterion))
+    .map((entry) => entry.criterion);
+  if (!criteria.length) return '';
+  return `INCOMPLETE: the worker's review packet marks ${criteria.length} of ${requirements.length} requirement(s) not_done (criterion ${criteria.slice(0, 20).join(', ')}${criteria.length > 20 ? ', …' : ''}). ${scalar(job.status)} does not mean the task is complete: do or re-delegate the missing work.`;
+}
 /** One-line verdict on the worker's review packet; empty unless the job requested one. */
 function reviewPacketLine(job) {
   if (job.reviewPacket !== true) return '';

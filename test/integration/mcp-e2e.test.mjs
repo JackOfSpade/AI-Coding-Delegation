@@ -1222,6 +1222,38 @@ test(
   },
 );
 
+test('MCP e2e: a write job with not_done criteria is asked once more, then reported as incomplete', { skip: windowsSkip }, async (t) => {
+  const reviewPacket = {
+    requirements: [{ criterion: 1, status: 'not_done', evidence: 'src/b.js was not written' }],
+    claims: [{ claim: 'a is exported as 1', path: 'src/a.js', startLine: 1, endLine: 1, quote: 'export const a = 1;' }],
+    uncertain: ['none'],
+    changedFiles: [{ path: 'src/a.js', why: 'new file' }],
+  };
+  const scripts = [
+    writeFileTurn('src/a.js', 'export const a = 1;\n'),
+    turn('finish', { summary: 'first', reviewPacket }, 'finish-first'),
+    turn('finish', { summary: 'second', reviewPacket }, 'finish-second'),
+  ];
+  await withServer(t, { scripts }, async ({ repo, open }) => {
+    const mcp = await open();
+    const started = await mcp.call('offload_start', {
+      task: 'create src/a.js and src/b.js',
+      ownedPaths: ['src/**'],
+      acceptanceCriteria: ['src/b.js exists'],
+      reviewPacket: true,
+      repoPath: repo,
+    });
+    assert.ok(!started.isError, started.text);
+    const done = await settled(mcp, started.jobId, repo);
+    assert.equal(done.status, 'DONE_UNVERIFIED');
+    assert.match(done.report, / 3 turns /);
+    assert.ok(
+      lines(done.report).some((line) => /^INCOMPLETE: .*1 of 1 requirement\(s\) not_done \(criterion 1\)/.test(line)),
+      done.report,
+    );
+  });
+});
+
 test('MCP e2e: a job that did not ask for a review packet reports none', { skip: windowsSkip }, async (t) => {
   await withServer(t, { scripts: [finish('plain', ['a/**'])] }, async ({ repo, open }) => {
     const mcp = await open();
